@@ -1,0 +1,44 @@
+[package]
+name = "resources-monitor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "A lightweight, customizable Windows resource monitor and manager written in Rust"
+repository = "https://github.com/S842155114/ResourcesMonitor"
+default-run = "resources-monitor"
+
+[features]
+default = ["nvml"]
+nvml = ["dep:nvml-wrapper"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11"] }
+open = "5"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.40"
+ureq = { version = "3", default-features = false, features = ["json", "gzip", "native-tls"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+nvml-wrapper = { version = "0.13", optional = true }
+tray-icon = "0.29"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
