@@ -1,0 +1,41 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local configuration and runtime data (never commit user data / secrets)
+config.local.toml
+settings.local.json
+*.local.json
+data/
+logs/
+*.log
+crash-dumps/
+*.dmp
+
+# Plugin runtime caches (plugin definitions under assets/plugins/ are tracked)
+assets/plugins/.cache/
+plugin-cache/
+
+# Editors / IDEs
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+
+# Packaging output
+dist/
+release/
+*.msi
+*.msix
+*.zip
+!assets/**/*.zip
