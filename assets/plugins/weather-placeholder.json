@@ -1,0 +1,71 @@
+{
+  "execution": {
+    "headers": {
+      "Accept": "application/json",
+      "X-Api-Key": "{{input.api_key}}"
+    },
+    "method": "GET",
+    "responseType": "json",
+    "timeoutSeconds": 10,
+    "type": "http",
+    "url": "{{input.endpoint}}"
+  },
+  "id": "weather-placeholder",
+  "inputs": [
+    {
+      "help": "Use an API you have an account with. The host contacts only this URL.",
+      "key": "endpoint",
+      "label": "Weather API endpoint (full URL, may include your city query)",
+      "placeholder": "https://api.example.com/v1/weather?city=Beijing",
+      "required": true,
+      "type": "string"
+    },
+    {
+      "help": "Your own key. Session-only: masked and not written to settings.json. Re-enter after restart; never commit it to a repository.",
+      "key": "api_key",
+      "label": "API key",
+      "required": true,
+      "type": "secret"
+    }
+  ],
+  "meta": {
+    "author": "ResourcesMonitor contributors",
+    "description": "Placeholder template: fill in your own weather API endpoint and key, then adjust the output paths to that API's response shape. Ships with no real key and contacts nothing until configured.",
+    "icon": "cloud",
+    "name": "Weather (placeholder template)",
+    "refreshIntervalSeconds": 1800,
+    "version": "1.0.0"
+  },
+  "outputs": [
+    {
+      "fallback": "—",
+      "format": "number",
+      "key": "temperature",
+      "label": "Temperature",
+      "path": "$.current.temperature",
+      "unit": "°C"
+    },
+    {
+      "fallback": "—",
+      "format": "text",
+      "key": "condition",
+      "label": "Condition",
+      "path": "$.current.condition"
+    },
+    {
+      "fallback": "—",
+      "format": "percent",
+      "key": "humidity",
+      "label": "Humidity",
+      "path": "$.current.humidity"
+    },
+    {
+      "fallback": "—",
+      "format": "number",
+      "key": "wind",
+      "label": "Wind",
+      "path": "$.current.wind_speed",
+      "unit": "km/h"
+    }
+  ]
+}

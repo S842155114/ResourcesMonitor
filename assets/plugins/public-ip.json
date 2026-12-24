@@ -1,0 +1,53 @@
+{
+  "execution": {
+    "headers": {
+      "Accept": "application/json"
+    },
+    "method": "GET",
+    "responseType": "json",
+    "timeoutSeconds": 10,
+    "type": "http",
+    "url": "https://ipapi.co/json/"
+  },
+  "id": "public-ip",
+  "inputs": [],
+  "meta": {
+    "author": "ResourcesMonitor contributors",
+    "description": "Shows this machine's public IP address and approximate location from a keyless JSON API. Contacts ipapi.co only.",
+    "homepage": "https://ipapi.co/",
+    "icon": "globe",
+    "name": "Public IP",
+    "refreshIntervalSeconds": 600,
+    "version": "1.0.0"
+  },
+  "outputs": [
+    {
+      "fallback": "—",
+      "format": "text",
+      "key": "ip",
+      "label": "Public IP",
+      "path": "$.ip"
+    },
+    {
+      "fallback": "—",
+      "format": "text",
+      "key": "city",
+      "label": "City",
+      "path": "$.city"
+    },
+    {
+      "fallback": "—",
+      "format": "text",
+      "key": "country",
+      "label": "Country",
+      "path": "$.country_name"
+    },
+    {
+      "fallback": "—",
+      "format": "text",
+      "key": "isp",
+      "label": "ISP",
+      "path": "$.org"
+    }
+  ]
+}

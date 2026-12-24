@@ -1,0 +1,62 @@
+{
+  "execution": {
+    "headers": {
+      "Accept": "application/json",
+      "Authorization": "Bearer {{input.api_key}}"
+    },
+    "method": "GET",
+    "responseType": "json",
+    "timeoutSeconds": 10,
+    "type": "http",
+    "url": "{{input.url}}"
+  },
+  "id": "universal-api",
+  "inputs": [
+    {
+      "help": "A GET endpoint returning JSON. The host contacts only this URL.",
+      "key": "url",
+      "label": "API URL",
+      "placeholder": "https://api.example.com/v1/status",
+      "required": true,
+      "type": "string"
+    },
+    {
+      "help": "Sent as a Bearer token if provided; omitted entirely when empty.",
+      "key": "api_key",
+      "label": "API key (optional)",
+      "required": false,
+      "type": "secret"
+    }
+  ],
+  "meta": {
+    "author": "ResourcesMonitor contributors",
+    "description": "Generic template: point it at any JSON HTTP API, then edit the output paths to pick the fields you want on the panel. Contacts only the URL you configure.",
+    "icon": "link",
+    "name": "Universal API",
+    "refreshIntervalSeconds": 300,
+    "version": "1.0.0"
+  },
+  "outputs": [
+    {
+      "fallback": "—",
+      "format": "text",
+      "key": "value_1",
+      "label": "Value 1",
+      "path": "$.value"
+    },
+    {
+      "fallback": "—",
+      "format": "text",
+      "key": "value_2",
+      "label": "Value 2",
+      "path": "$.data.value"
+    },
+    {
+      "fallback": "—",
+      "format": "text",
+      "key": "status",
+      "label": "Status",
+      "path": "$.status"
+    }
+  ]
+}

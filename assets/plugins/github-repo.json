@@ -1,0 +1,85 @@
+{
+  "execution": {
+    "headers": {
+      "Accept": "application/vnd.github+json",
+      "Authorization": "Bearer {{input.token}}"
+    },
+    "method": "GET",
+    "responseType": "json",
+    "timeoutSeconds": 10,
+    "type": "http",
+    "url": "https://api.github.com/repos/{{input.owner}}/{{input.repo}}"
+  },
+  "id": "github-repo",
+  "inputs": [
+    {
+      "default": "S842155114",
+      "key": "owner",
+      "label": "Repository owner",
+      "placeholder": "e.g. octocat",
+      "required": true,
+      "type": "string"
+    },
+    {
+      "default": "ResourcesMonitor",
+      "key": "repo",
+      "label": "Repository name",
+      "placeholder": "e.g. Hello-World",
+      "required": true,
+      "type": "string"
+    },
+    {
+      "help": "Leave empty for unauthenticated requests. Session-only: masked, not written to settings.json, and sent only to api.github.com. Re-enter after restart.",
+      "key": "token",
+      "label": "GitHub token (optional, raises rate limit)",
+      "required": false,
+      "type": "secret"
+    }
+  ],
+  "meta": {
+    "author": "ResourcesMonitor contributors",
+    "description": "Shows stars, forks and open issues for a GitHub repository. Contacts api.github.com only. An optional token raises the API rate limit.",
+    "homepage": "https://docs.github.com/en/rest/repos/repos",
+    "icon": "code",
+    "name": "GitHub Repository",
+    "refreshIntervalSeconds": 900,
+    "version": "1.0.0"
+  },
+  "outputs": [
+    {
+      "fallback": "—",
+      "format": "number",
+      "key": "stars",
+      "label": "Stars",
+      "path": "$.stargazers_count"
+    },
+    {
+      "fallback": "—",
+      "format": "number",
+      "key": "forks",
+      "label": "Forks",
+      "path": "$.forks_count"
+    },
+    {
+      "fallback": "—",
+      "format": "number",
+      "key": "open_issues",
+      "label": "Open issues",
+      "path": "$.open_issues_count"
+    },
+    {
+      "fallback": "—",
+      "format": "text",
+      "key": "language",
+      "label": "Language",
+      "path": "$.language"
+    },
+    {
+      "fallback": "—",
+      "format": "date",
+      "key": "updated_at",
+      "label": "Last push",
+      "path": "$.pushed_at"
+    }
+  ]
+}

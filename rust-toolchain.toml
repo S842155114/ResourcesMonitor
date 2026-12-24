@@ -1,0 +1,8 @@
+# Pinned channel for reproducible builds. Bump deliberately, not implicitly:
+# a floating "stable" would silently change compiler behaviour between CI runs.
+# See docs/ARCHITECTURE.md ("Toolchain policy").
+[toolchain]
+channel = "1.95.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]

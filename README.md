@@ -1,2 +1,135 @@
 # ResourcesMonitor
-资源监控与管理器
+
+> Windows 资源监控与管理器 · A Windows resource monitor and manager, written in Rust.
+>
+> [English documentation](README.en.md) · [架构 / Architecture](docs/ARCHITECTURE.md) ·
+> [插件开发 / Plugin guide](docs/PLUGIN_DEV_GUIDE.md) · [功能对照 / Feature parity](docs/FEATURE_PARITY.md)
+
+ResourcesMonitor 是一个用 Rust 编写的 Windows 桌面资源监控工具：把 CPU、内存、GPU、
+磁盘、网络等指标放进一个轻量、可定制、可扩展的悬浮面板里，并提供进程查看与管理能力。
+它的设计目标不是堆功能，而是三件事：**读数可信、开销可控、扩展不执行任意代码**。
+
+## 功能概览
+
+- **核心指标**：CPU 总占用与每核占用、频率；内存与交换空间；磁盘容量与读写速率；
+  网络上下行速率与累计流量；GPU 占用与显存（取决于驱动与接口可用性）。
+- **进程归因**：按 CPU / 内存 / 磁盘排序、按名称/PID 搜索进程，查看 PID、运行时间与 exe 路径（悬停）；结束进程需二次确认，并以 PID + 启动时间校验身份。
+- **四种界面**：竖屏面板、横条、贴任务栏上方/覆盖位置的任务栏条、完整仪表盘；支持置顶、拖动、透明度、缩放、点击穿透、靠边自动隐藏、位置记忆、三色阈值与平滑动画。任务栏条不是 Shell 子窗口内嵌。
+- **历史与事件**：7 天历史采样、趋势图、回放滑杆、CSV 导出、流量日统计；异常检测、持续阈值/突增规则、冷却、事件时间线与根因提示。
+- **主题**：JSON 声明式主题，内置 4 套原创主题（`assets/themes/`），可热切换。
+- **多语言**：JSON 语言包，内置简体中文、繁體中文、English、日本語、한국어、Deutsch、
+  Français、Español、Русский（`assets/lang/`）。
+- **声明式插件**：用 JSON 描述「请求什么、如何提取字段、如何展示」，宿主执行，
+  插件本身不携带可执行代码。示例见 `assets/plugins/`，格式见
+  [插件开发指南](docs/PLUGIN_DEV_GUIDE.md)。
+- **工具与接口**：网络测速（延迟/抖动/下载/上传）、只读网页监控与 JSON/Prometheus/SSE API（默认 `127.0.0.1` + token）、系统工具箱、内存工作集整理（明确说明并非真释放 RAM）、开机自启、GitHub release 更新检查。
+- **传感器诚实标注**：sysinfo Components、NVIDIA NVML 与可选 JSON 传感器桥（HWiNFO/LibreHardwareMonitor 导出器等）统一标注来源与置信度；未知值显示不可用，不造数。FPS 检测外部 `PresentMon.exe` 并解析 CSV，无则明确不可用。
+
+## 诚实的限制（请先读这一节）
+
+有些能力在 Windows 上没有稳定、免驱动的公开接口。本项目选择**降级并明确标注**，
+而不是伪造读数。完整对照见 [docs/FEATURE_PARITY.md](docs/FEATURE_PARITY.md)，要点：
+
+| 能力 | 现状 | 原因 |
+| --- | --- | --- |
+| 硬件传感器（CPU/GPU 温度、风扇转速、电压） | **部分可用 / 可能缺失** | 多数主板传感器需要厂商驱动或内核级访问；无驱动时只显示能从公开接口拿到的子集，缺失项显示为「不可用」而非 0。 |
+| 游戏 FPS / 帧时间 | **需外部 PresentMon** | 本项目不打包 PresentMon；检测配置路径、exe 同目录、`tools/PresentMon.exe` 或 PATH，解析其 CSV。无 PresentMon、权限不足（管理员或 Performance Log Users）或被拦截时显示不可用。 |
+| 任务栏内嵌显示 | **降级为置顶任务栏条** | Windows 11 不提供受支持的任务栏嵌入 API；本项目不使用未公开 Shell 子窗口结构，而是把无边框置顶条贴到任务栏上方/覆盖位置，并保留托盘菜单。 |
+| 磁盘活动率 / SMART / 电池电气量 | **部分不可用** | 当前磁盘活动率未接 PDH PhysicalDisk，SMART/NVMe IOCTL 与 Battery IOCTL/WMI 健康度未实现；磁盘温度仅来自 Components/传感器桥，Windows 电池仅 `GetSystemPowerStatus` 基础字段。 |
+
+如果某个指标在你的机器上显示「不可用」，那是刻意为之：宁可缺失，也不显示编造的数字。
+
+## 快速开始
+
+### 下载运行
+
+从 Releases 下载 `resources-monitor-windows-x64` 压缩包，解压后运行可执行文件即可。
+配置与历史写在用户配置/数据目录；不写注册表（开机自启选项除外，且可随时关闭）。插件 `password`/`secret` 输入与网页 token 仅保存在当前会话内存，不写入 `settings.json`。
+
+### 从源码构建
+
+需要 Rust（版本由仓库根目录 `rust-toolchain.toml` 固定，rustup 会自动安装）与
+MSVC 构建工具（Windows 上为 Visual Studio Build Tools）。
+
+```powershell
+git clone https://github.com/S842155114/ResourcesMonitor.git
+cd ResourcesMonitor
+cargo build --release --target x86_64-pc-windows-msvc
+# 产物：target\x86_64-pc-windows-msvc\release\
+```
+
+开发常用命令：
+
+```powershell
+cargo run                 # 调试运行
+cargo test                # 单元与集成测试
+cargo fmt --all           # 格式化
+cargo clippy --all-targets -- -D warnings
+```
+
+## 配置
+
+- **主题**：把主题 JSON 放进 `assets/themes/`（或用户配置目录的 `themes/`），
+  在设置中选择。格式见任意内置主题；字段缺失时回退到默认值，不会崩溃。
+- **语言**：`assets/lang/<locale>.json`，键缺失时回退到英文，再缺失时显示键名本身，
+  方便发现漏译。
+- **插件**：把声明式插件 JSON 放进 `assets/plugins/`，重启或在设置中刷新后生效。
+  插件只能访问其声明的 HTTP URL；命令执行未实现。私网/本地地址、超大响应与长请求会被拦截，详见插件指南。
+- **刷新间隔、面板位置、阈值**等在设置界面修改并持久化。
+
+## 项目结构
+
+```
+ResourcesMonitor/
+├─ src/                  # Rust 源码（采样、渲染、插件宿主、平台层）
+├─ assets/
+│  ├─ themes/            # 内置原创主题（JSON）
+│  ├─ lang/              # 语言包（JSON）
+│  └─ plugins/           # 声明式插件示例（JSON）
+├─ docs/
+│  ├─ ARCHITECTURE.md    # 架构与设计取舍
+│  ├─ PLUGIN_DEV_GUIDE.md# 插件格式与安全模型
+│  └─ FEATURE_PARITY.md  # 与同类工具的能力对照及降级说明
+├─ .github/workflows/    # CI（fmt / clippy / test / Windows 构建）
+├─ rust-toolchain.toml   # 固定工具链版本
+└─ Cargo.toml
+```
+
+## 设计原则
+
+1. **不伪造数据**：拿不到的指标明确显示为不可用，并说明原因。
+2. **插件不执行代码**：声明式 JSON + 宿主执行，权限在声明中可见、可审计。
+3. **采样与渲染解耦**：采样线程只产出快照，UI 只消费快照；慢采样不卡界面。
+4. **平台差异收敛在一层**：Windows 专有 API 只出现在平台层，核心逻辑可跨平台测试。
+5. **原创资产**：主题、语言包、插件示例均为本项目原创，不复制其他项目的代码与资产。
+
+## 参与贡献
+
+欢迎 Issue 与 PR。提交前请确保 `cargo fmt`、`cargo clippy -- -D warnings`、`cargo test`
+全部通过（CI 会做同样检查，并校验 `assets/` 下所有 JSON 的合法性）。
+新增指标时请同时更新 [docs/FEATURE_PARITY.md](docs/FEATURE_PARITY.md)，
+并注明数据来源接口与降级行为。
+
+## 许可证
+
+[MIT](LICENSE)
+
+---
+
+## English summary
+
+ResourcesMonitor is a Windows resource monitor and manager written in Rust. It shows
+CPU (total and per-core), memory, disk, network and GPU metrics in a lightweight,
+customisable floating panel, with process inspection/management, history charts,
+JSON themes (4 original built-ins), 9 bundled languages, threshold notifications,
+and **declarative JSON plugins** — plugins describe what to fetch and how to display
+it, while the host performs execution, so a plugin never ships executable code.
+
+Some capabilities have no stable, driver-free public API on Windows. This project
+degrades explicitly instead of fabricating numbers: hardware sensors (temperatures,
+fans, voltages) are partial without vendor drivers, FPS/frame-time capture is
+requires an external PresentMon executable, and taskbar embedding is replaced by an always-on-top taskbar strip (not a Shell child window) plus tray/panel modes because Windows 11 offers no supported taskbar-embedding API. See [docs/FEATURE_PARITY.md](docs/FEATURE_PARITY.md) for the
+full, honest matrix, and [README.en.md](README.en.md) for the full English docs.
+
+Build: `cargo build --release --target x86_64-pc-windows-msvc`
+(toolchain pinned by `rust-toolchain.toml`). License: MIT.
