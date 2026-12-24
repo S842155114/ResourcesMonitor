@@ -90,7 +90,7 @@ ResourcesMonitor/
 │  ├─ ARCHITECTURE.md    # 架构与设计取舍
 │  ├─ PLUGIN_DEV_GUIDE.md# 插件格式与安全模型
 │  └─ FEATURE_PARITY.md  # 与同类工具的能力对照及降级说明
-├─ .github/workflows/    # CI（fmt / clippy / test / Windows 构建）
+├─ docs/github-actions-ci.yml  # CI 模板（复制到 .github/workflows/ci.yml 启用）
 ├─ rust-toolchain.toml   # 固定工具链版本
 └─ Cargo.toml
 ```
@@ -106,7 +106,7 @@ ResourcesMonitor/
 ## 参与贡献
 
 欢迎 Issue 与 PR。提交前请确保 `cargo fmt`、`cargo clippy -- -D warnings`、`cargo test`
-全部通过（CI 会做同样检查，并校验 `assets/` 下所有 JSON 的合法性）。
+全部通过。CI 模板在 `docs/github-actions-ci.yml`，复制到 `.github/workflows/ci.yml` 后启用（fmt / clippy / test / Windows 构建，并校验 `assets/` 下所有 JSON）。
 新增指标时请同时更新 [docs/FEATURE_PARITY.md](docs/FEATURE_PARITY.md)，
 并注明数据来源接口与降级行为。
 
