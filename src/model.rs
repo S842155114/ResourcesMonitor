@@ -116,6 +116,10 @@ pub struct DiskInfo {
     pub read_bytes_per_sec: f64,
     pub write_bytes_per_sec: f64,
     pub activity_percent: Option<f32>,
+    /// Average disk queue length (PDH Avg. Disk Queue Length); `None`
+    /// when unavailable, never estimated.
+    #[serde(default)]
+    pub queue_length: Option<f32>,
     pub activity_source: String,
     pub temperature_c: Option<f32>,
     pub removable: bool,
@@ -276,6 +280,7 @@ impl Snapshot {
             "disk.write" => disk.map(|d| d.write_bytes_per_sec),
             "disk.temp" => disk.and_then(|d| d.temperature_c).map(|v| v as f64),
             "disk.activity" => disk.and_then(|d| d.activity_percent).map(|v| v as f64),
+            "disk.queue" => disk.and_then(|d| d.queue_length).map(|v| v as f64),
             "net.down" => net.map(|n| n.download_bytes_per_sec),
             "net.up" => net.map(|n| n.upload_bytes_per_sec),
             "battery.percent" => self.battery.percent.map(|v| v as f64),

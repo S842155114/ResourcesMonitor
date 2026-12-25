@@ -201,33 +201,145 @@ pub fn enrich_nvidia_gpus(gpus: &mut [GpuInfo]) {
 #[cfg(not(all(windows, feature = "nvml")))]
 pub fn enrich_nvidia_gpus(_gpus: &mut [GpuInfo]) {}
 
-/// Disk activity from the Windows PDH `\PhysicalDisk(*)\% Idle Time`
-/// counter (activity = 100 - idle). The query is kept open between polls
-/// because rate counters need two samples; the first poll only establishes
-/// the baseline and returns nothing. Any PDH failure degrades to an empty
-/// result so callers show the metric as unavailable instead of estimating.
-/// Non-Windows builds always return an empty result.
+/// One physical disk's PDH readings: activity percent derived from
+/// `\PhysicalDisk(*)\% Idle Time` (activity = 100 - idle) and the
+/// `\PhysicalDisk(*)\Avg. Disk Queue Length` (average number of read/write
+/// requests queued or in service over the sample interval; the averaged
+/// counter is used instead of the instantaneous Current queue length, which
+/// is mostly noise at UI poll rates). Either value may be `None` when its
+/// counter is unavailable; values are never estimated.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiskPdhReading {
+    pub instance: String,
+    pub activity_percent: Option<f32>,
+    pub queue_length: Option<f32>,
+}
+
+/// Merge per-counter `(instance, value)` lists into one reading per
+/// instance. Instances present in only one list keep the other value as
+/// `None`.
+pub fn merge_disk_pdh(
+    activity: Vec<(String, f32)>,
+    queue: Vec<(String, f32)>,
+) -> Vec<DiskPdhReading> {
+    let mut out: Vec<DiskPdhReading> = activity
+        .into_iter()
+        .map(|(instance, value)| DiskPdhReading {
+            instance,
+            activity_percent: Some(value),
+            queue_length: None,
+        })
+        .collect();
+    for (instance, value) in queue {
+        if let Some(reading) = out
+            .iter_mut()
+            .find(|r| r.instance.eq_ignore_ascii_case(&instance))
+        {
+            reading.queue_length = Some(value);
+        } else {
+            out.push(DiskPdhReading {
+                instance,
+                activity_percent: None,
+                queue_length: Some(value),
+            });
+        }
+    }
+    out
+}
+
+/// Disk activity and queue length from the Windows PDH PhysicalDisk
+/// counters. The query is kept open between polls because both counters are
+/// interval-based and need two samples; the first poll only establishes the
+/// baseline and returns nothing. If one counter cannot be added the other
+/// still reports. Any PDH failure degrades to an empty result so callers
+/// show the metrics as unavailable instead of estimating. Non-Windows
+/// builds always return an empty result.
 #[derive(Default)]
 pub struct DiskActivitySampler {
     #[cfg(windows)]
     query: Option<isize>,
     #[cfg(windows)]
-    counter: Option<isize>,
+    idle_counter: Option<isize>,
+    #[cfg(windows)]
+    queue_counter: Option<isize>,
     #[cfg(windows)]
     primed: bool,
 }
 
 impl DiskActivitySampler {
-    /// Returns `(instance_name, activity_percent)` pairs, e.g.
-    /// `("0 C:", 42.0)`. The `_Total` instance is excluded.
+    /// Returns one reading per physical disk instance, e.g. instance
+    /// `"0 C:"`. The `_Total` instance is excluded.
     #[cfg(windows)]
-    pub fn poll(&mut self) -> Vec<(String, f32)> {
+    pub fn poll(&mut self) -> Vec<DiskPdhReading> {
         use windows::Win32::System::Performance::{
             PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W,
             PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
-            PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+            PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
         };
         use windows::core::{PCWSTR, PWSTR, w};
+
+        // Read one wildcard counter as `(instance, value)` pairs, excluding
+        // `_Total` and invalid/non-finite samples.
+        fn read_counter(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+            let mut buffer_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            // SAFETY: null buffer with zero size asks PDH for the required size.
+            let status = unsafe {
+                PdhGetFormattedCounterArrayW(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buffer_size,
+                    &mut item_count,
+                    None,
+                )
+            };
+            if status != PDH_MORE_DATA || buffer_size == 0 {
+                return Vec::new();
+            }
+            let mut buffer = vec![0u8; buffer_size as usize];
+            // SAFETY: buffer has buffer_size bytes as PDH requested; PDH writes
+            // item_count PDH_FMT_COUNTERVALUE_ITEM_W entries plus name strings
+            // into it.
+            let status = unsafe {
+                PdhGetFormattedCounterArrayW(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buffer_size,
+                    &mut item_count,
+                    Some(buffer.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
+                )
+            };
+            if status != 0 {
+                return Vec::new();
+            }
+            let items = unsafe {
+                std::slice::from_raw_parts(
+                    buffer.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+                    item_count as usize,
+                )
+            };
+            let mut out = Vec::new();
+            for item in items {
+                let cstatus = item.FmtValue.CStatus;
+                if cstatus != PDH_CSTATUS_VALID_DATA && cstatus != PDH_CSTATUS_NEW_DATA {
+                    continue;
+                }
+                if item.szName.is_null() {
+                    continue;
+                }
+                // SAFETY: szName points into buffer and is NUL-terminated.
+                let name = unsafe { PWSTR(item.szName.0).to_string() }.unwrap_or_default();
+                if name.eq_ignore_ascii_case("_Total") {
+                    continue;
+                }
+                // SAFETY: PDH_FMT_DOUBLE was requested, so doubleValue is valid.
+                let value = unsafe { item.FmtValue.Anonymous.doubleValue };
+                if value.is_finite() {
+                    out.push((name, value));
+                }
+            }
+            out
+        }
 
         if self.query.is_none() {
             let mut query = PDH_HQUERY(std::ptr::null_mut());
@@ -237,94 +349,59 @@ impl DiskActivitySampler {
             if status != 0 || query.0.is_null() {
                 return Vec::new();
             }
-            let mut counter = PDH_HCOUNTER(std::ptr::null_mut());
             // English counter names work regardless of the Windows UI
-            // language; the wildcard expands to every physical disk.
-            let status = unsafe {
-                PdhAddEnglishCounterW(query, w!("\\PhysicalDisk(*)\\% Idle Time"), 0, &mut counter)
+            // language; the wildcard expands to every physical disk. Each
+            // counter is added independently so one failing does not lose
+            // the other.
+            let add = |path: PCWSTR| -> Option<isize> {
+                let mut counter = PDH_HCOUNTER(std::ptr::null_mut());
+                // SAFETY: query is live; counter is a valid out-pointer.
+                let status = unsafe { PdhAddEnglishCounterW(query, path, 0, &mut counter) };
+                if status != 0 || counter.0.is_null() {
+                    None
+                } else {
+                    Some(counter.0 as isize)
+                }
             };
-            if status != 0 || counter.0.is_null() {
+            self.idle_counter = add(w!("\\PhysicalDisk(*)\\% Idle Time"));
+            self.queue_counter = add(w!("\\PhysicalDisk(*)\\Avg. Disk Queue Length"));
+            if self.idle_counter.is_none() && self.queue_counter.is_none() {
                 // SAFETY: query came from a successful PdhOpenQueryW.
-                unsafe { windows::Win32::System::Performance::PdhCloseQuery(query) };
+                unsafe { PdhCloseQuery(query) };
                 return Vec::new();
             }
             self.query = Some(query.0 as isize);
-            self.counter = Some(counter.0 as isize);
             self.primed = false;
         }
         let query = PDH_HQUERY(self.query.unwrap() as *mut core::ffi::c_void);
-        let counter = PDH_HCOUNTER(self.counter.unwrap() as *mut core::ffi::c_void);
-        // SAFETY: query/counter are live handles owned by this sampler.
+        // SAFETY: query/counters are live handles owned by this sampler.
         if unsafe { PdhCollectQueryData(query) } != 0 {
             return Vec::new();
         }
         if !self.primed {
-            // First sample is only a baseline for the rate calculation.
+            // First sample is only a baseline for the interval calculation.
             self.primed = true;
             return Vec::new();
         }
-        let mut buffer_size: u32 = 0;
-        let mut item_count: u32 = 0;
-        // SAFETY: null buffer with zero size asks PDH for the required size.
-        let status = unsafe {
-            PdhGetFormattedCounterArrayW(
-                counter,
-                PDH_FMT_DOUBLE,
-                &mut buffer_size,
-                &mut item_count,
-                None,
-            )
-        };
-        if status != PDH_MORE_DATA || buffer_size == 0 {
-            return Vec::new();
-        }
-        let mut buffer = vec![0u8; buffer_size as usize];
-        // SAFETY: buffer has buffer_size bytes as PDH requested; PDH writes
-        // item_count PDH_FMT_COUNTERVALUE_ITEM_W entries plus name strings
-        // into it.
-        let status = unsafe {
-            PdhGetFormattedCounterArrayW(
-                counter,
-                PDH_FMT_DOUBLE,
-                &mut buffer_size,
-                &mut item_count,
-                Some(buffer.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
-            )
-        };
-        if status != 0 {
-            return Vec::new();
-        }
-        let items = unsafe {
-            std::slice::from_raw_parts(
-                buffer.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
-                item_count as usize,
-            )
-        };
-        let mut out = Vec::new();
-        for item in items {
-            let cstatus = item.FmtValue.CStatus;
-            if cstatus != PDH_CSTATUS_VALID_DATA && cstatus != PDH_CSTATUS_NEW_DATA {
-                continue;
-            }
-            if item.szName.is_null() {
-                continue;
-            }
-            // SAFETY: szName points into buffer and is NUL-terminated.
-            let name = unsafe { PWSTR(item.szName.0).to_string() }.unwrap_or_default();
-            if name.eq_ignore_ascii_case("_Total") {
-                continue;
-            }
-            // SAFETY: PDH_FMT_DOUBLE was requested, so doubleValue is valid.
-            let idle = unsafe { item.FmtValue.Anonymous.doubleValue };
-            if idle.is_finite() {
-                out.push((name, (100.0 - idle).clamp(0.0, 100.0) as f32));
-            }
-        }
-        out
+        let activity = self
+            .idle_counter
+            .map(|c| read_counter(PDH_HCOUNTER(c as *mut core::ffi::c_void)))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, idle)| (name, (100.0 - idle).clamp(0.0, 100.0) as f32))
+            .collect();
+        let queue = self
+            .queue_counter
+            .map(|c| read_counter(PDH_HCOUNTER(c as *mut core::ffi::c_void)))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, value)| (name, value.max(0.0) as f32))
+            .collect();
+        merge_disk_pdh(activity, queue)
     }
 
     #[cfg(not(windows))]
-    pub fn poll(&mut self) -> Vec<(String, f32)> {
+    pub fn poll(&mut self) -> Vec<DiskPdhReading> {
         Vec::new()
     }
 }
@@ -347,20 +424,21 @@ impl Drop for DiskActivitySampler {
 
 /// Match a mount point such as `C:\` to a PhysicalDisk instance such as
 /// `0 C:` or `1 D: E:` (one physical disk can host several drive letters,
-/// which then share the same activity value). Returns `None` when the
-/// mount point has no drive letter or no instance contains it.
-pub fn match_disk_activity<'a>(
+/// which then share the same values). Returns `None` when the mount point
+/// has no drive letter or no instance contains it.
+pub fn match_physical_disk<'a>(
     mount_point: &str,
-    instances: &'a [(String, f32)],
-) -> Option<&'a (String, f32)> {
+    readings: &'a [DiskPdhReading],
+) -> Option<&'a DiskPdhReading> {
     let mut chars = mount_point.chars();
     let letter = chars.next()?;
     if !letter.is_ascii_alphabetic() || chars.next() != Some(':') {
         return None;
     }
     let token = format!("{}:", letter.to_ascii_uppercase());
-    instances.iter().find(|(instance, _)| {
-        instance
+    readings.iter().find(|reading| {
+        reading
+            .instance
             .split_whitespace()
             .any(|part| part.eq_ignore_ascii_case(&token))
     })
@@ -941,25 +1019,56 @@ mod battery_tests {
 
 #[cfg(test)]
 mod disk_activity_tests {
-    use super::match_disk_activity;
+    use super::{DiskPdhReading, match_physical_disk, merge_disk_pdh};
 
-    fn instances() -> Vec<(String, f32)> {
-        vec![("0 C:".to_string(), 42.0), ("1 D: E:".to_string(), 7.5)]
+    fn readings() -> Vec<DiskPdhReading> {
+        vec![
+            DiskPdhReading {
+                instance: "0 C:".to_string(),
+                activity_percent: Some(42.0),
+                queue_length: Some(1.5),
+            },
+            DiskPdhReading {
+                instance: "1 D: E:".to_string(),
+                activity_percent: Some(7.5),
+                queue_length: None,
+            },
+        ]
     }
 
     #[test]
     fn matches_drive_letter() {
-        let data = instances();
-        assert_eq!(match_disk_activity("C:\\", &data).map(|v| v.1), Some(42.0));
-        assert_eq!(match_disk_activity("e:\\", &data).map(|v| v.1), Some(7.5));
+        let data = readings();
+        let c = match_physical_disk("C:\\", &data).unwrap();
+        assert_eq!(c.activity_percent, Some(42.0));
+        assert_eq!(c.queue_length, Some(1.5));
+        assert_eq!(
+            match_physical_disk("e:\\", &data).map(|v| v.activity_percent),
+            Some(Some(7.5))
+        );
     }
 
     #[test]
     fn no_match_is_none() {
-        let data = instances();
-        assert!(match_disk_activity("F:\\", &data).is_none());
-        assert!(match_disk_activity("/", &data).is_none());
-        assert!(match_disk_activity("", &data).is_none());
+        let data = readings();
+        assert!(match_physical_disk("F:\\", &data).is_none());
+        assert!(match_physical_disk("/", &data).is_none());
+        assert!(match_physical_disk("", &data).is_none());
+    }
+
+    #[test]
+    fn merge_combines_counters_by_instance() {
+        let merged = merge_disk_pdh(
+            vec![("0 C:".to_string(), 42.0), ("1 D:".to_string(), 7.5)],
+            vec![("0 c:".to_string(), 1.5), ("2 F:".to_string(), 0.25)],
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].activity_percent, Some(42.0));
+        assert_eq!(merged[0].queue_length, Some(1.5));
+        // Activity-only and queue-only instances keep the other side None.
+        assert_eq!(merged[1].queue_length, None);
+        assert_eq!(merged[2].activity_percent, None);
+        assert_eq!(merged[2].queue_length, Some(0.25));
     }
 }
 

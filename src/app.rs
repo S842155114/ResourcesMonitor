@@ -1065,14 +1065,21 @@ impl ResourcesApp {
         ui.columns(2, |cols| {
             cols[0].label(RichText::new(self.i18n.t("disks")).strong());
             for disk in &s.disks {
-                cols[0].label(format!(
+                let mut line = format!(
                     "{} {} · {:.1}% · R {} W {}",
                     disk.mount_point,
                     disk.kind,
                     disk.used_percent(),
                     format_rate(disk.read_bytes_per_sec),
                     format_rate(disk.write_bytes_per_sec)
-                ));
+                );
+                if let Some(activity) = disk.activity_percent {
+                    line.push_str(&format!(" · {activity:.0}%"));
+                }
+                if let Some(queue) = disk.queue_length {
+                    line.push_str(&format!(" · Q {queue:.2}"));
+                }
+                cols[0].label(line);
             }
             cols[1].label(RichText::new(self.i18n.t("networks")).strong());
             for net in &s.networks {
@@ -2072,6 +2079,7 @@ fn is_default_metric_label(metric: &crate::config::MetricConfig) -> bool {
             | ("disk.write", "Disk Write")
             | ("disk.temp", "Disk Temperature")
             | ("disk.activity", "Disk Activity")
+            | ("disk.queue", "Disk Queue Length")
             | ("net.down", "Download")
             | ("net.up", "Upload")
             | ("battery.percent", "Battery")
@@ -2171,6 +2179,8 @@ fn format_metric(key: &str, value: f64, snapshot: &Snapshot, settings: &Settings
             format_rate(value).trim_end_matches("/s").to_string(),
             (value / (100.0 * 1024.0 * 1024.0)) as f32,
         ),
+        // Average queue length: two decimals (often < 1), bar scaled to 8.
+        "disk.queue" => (format!("{value:.2}"), (value / 8.0) as f32),
         "fps" => (
             format!("{value:.0}"),
             (value / settings.recorded_max_fps.max(1.0) as f64) as f32,
@@ -2186,6 +2196,9 @@ fn threshold_color(key: &str, value: f64, settings: &Settings, theme: &Theme) ->
             settings.thresholds.disk_warn_mb * 1024.0 * 1024.0,
             settings.thresholds.disk_crit_mb * 1024.0 * 1024.0,
         )
+    } else if key == "disk.queue" {
+        // Sustained average queue above ~4 means requests are waiting.
+        (4.0, 8.0)
     } else if key == "net.up" {
         (
             settings.thresholds.net_up_warn_mb * 1024.0 * 1024.0,

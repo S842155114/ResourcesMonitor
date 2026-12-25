@@ -156,7 +156,7 @@ impl Collector {
                 );
                 let read = usage.total_read_bytes.saturating_sub(prev.0) as f64 / elapsed;
                 let write = usage.total_written_bytes.saturating_sub(prev.1) as f64 / elapsed;
-                let activity = platform::match_disk_activity(&id, &disk_activity);
+                let pdh = platform::match_physical_disk(&id, &disk_activity);
                 snap.disks.push(DiskInfo {
                     id: id.clone(),
                     name: disk.name().to_string_lossy().into_owned(),
@@ -167,9 +167,18 @@ impl Collector {
                     available_bytes: disk.available_space(),
                     read_bytes_per_sec: read,
                     write_bytes_per_sec: write,
-                    activity_percent: activity.map(|v| v.1),
-                    activity_source: activity
-                        .map(|v| format!("PDH PhysicalDisk({}) % Idle Time", v.0))
+                    activity_percent: pdh.and_then(|v| v.activity_percent),
+                    queue_length: pdh.and_then(|v| v.queue_length),
+                    activity_source: pdh
+                        .map(|v| {
+                            let counters = match (v.activity_percent, v.queue_length) {
+                                (Some(_), Some(_)) => "% Idle Time + Avg. Disk Queue Length",
+                                (Some(_), None) => "% Idle Time",
+                                (None, Some(_)) => "Avg. Disk Queue Length",
+                                (None, None) => "unavailable",
+                            };
+                            format!("PDH PhysicalDisk({}) {}", v.instance, counters)
+                        })
                         .unwrap_or_default(),
                     temperature_c: None,
                     removable: disk.is_removable(),
@@ -462,6 +471,18 @@ fn add_derived_sensors(snap: &mut Snapshot) {
             "disk",
             disk.activity_percent.map(|v| v as f64),
             "%",
+            if disk.activity_source.is_empty() {
+                "PDH PhysicalDisk (unavailable)"
+            } else {
+                &disk.activity_source
+            },
+        );
+        add(
+            "disk.queue",
+            "Disk Queue Length",
+            "disk",
+            disk.queue_length.map(|v| v as f64),
+            "requests",
             if disk.activity_source.is_empty() {
                 "PDH PhysicalDisk (unavailable)"
             } else {

@@ -234,6 +234,7 @@ pub fn default_metrics() -> Vec<MetricConfig> {
         MetricConfig::new("disk.write", "Disk Write", "W", "/s", 41),
         MetricConfig::new("disk.temp", "Disk Temperature", "DT", "°C", 42),
         MetricConfig::new("disk.activity", "Disk Activity", "DA", "%", 43),
+        MetricConfig::new("disk.queue", "Disk Queue Length", "DQ", "", 44),
         MetricConfig::new("net.down", "Download", "↓", "/s", 50),
         MetricConfig::new("net.up", "Upload", "↑", "/s", 51),
         MetricConfig::new("battery.percent", "Battery", "BAT", "%", 60),
