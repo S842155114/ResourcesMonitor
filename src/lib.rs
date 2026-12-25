@@ -2,6 +2,7 @@ pub mod anomaly;
 pub mod app;
 pub mod collector;
 pub mod config;
+pub mod fonts;
 pub mod history;
 pub mod i18n;
 pub mod model;

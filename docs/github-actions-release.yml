@@ -1,0 +1,108 @@
+# Release workflow template.
+#
+# Copy this file to .github/workflows/release.yml to enable it.
+# It is kept under docs/ because the automation that maintains this
+# repository cannot write workflow files; the repository owner enables
+# it by copying it once.
+#
+# Usage:
+#   git tag v0.1.0 && git push origin v0.1.0
+# or run it manually from the Actions tab (workflow_dispatch) and enter
+# a version such as v0.1.0. Either way it builds the Windows x64 MSVC
+# release binary, packages it with assets and docs, generates a SHA256
+# checksum, and creates (or updates) the GitHub Release for that tag.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag to release, e.g. v0.1.0"
+        required: true
+        type: string
+
+# Creating a Release and uploading assets needs write access to contents.
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  release-windows:
+    name: Build and publish Windows x64 release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Resolve the version from the pushed tag or the manual input and
+      # validate it before doing any expensive work.
+      - name: Resolve and validate version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $version = '${{ inputs.version }}'.Trim()
+          } else {
+            $version = $env:GITHUB_REF_NAME
+          }
+          if ($version -notmatch '^v\d+\.\d+\.\d+([-.+][0-9A-Za-z.-]+)?$') {
+            Write-Error "Invalid version '$version'; expected e.g. v0.1.0"
+            exit 1
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Releasing $version"
+
+      - name: Install Rust (pinned by rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo registry and build artefacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --all-features
+
+      - name: Build release binary
+        run: cargo build --release --all-features --target x86_64-pc-windows-msvc
+
+      # Stage exe + assets + docs, zip them, and checksum the zip.
+      - name: Package release archive
+        id: package
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $name = "ResourcesMonitor-$version-windows-x64"
+          $stage = Join-Path $PWD "dist/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/*.exe" $stage
+          Copy-Item -Recurse assets $stage
+          Copy-Item README.md, README.en.md, LICENSE $stage
+          $zip = "dist/$name.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -FilePath "$zip.sha256" -Encoding ascii
+          Write-Host "Packaged $zip"
+          Write-Host "SHA256 $hash"
+
+      # Creates the Release for the tag if needed, otherwise updates it;
+      # re-running replaces the uploaded assets.
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: ResourcesMonitor ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/ResourcesMonitor-${{ steps.version.outputs.version }}-windows-x64.zip
+            dist/ResourcesMonitor-${{ steps.version.outputs.version }}-windows-x64.zip.sha256

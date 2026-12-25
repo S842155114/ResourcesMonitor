@@ -43,7 +43,7 @@ ResourcesMonitor 是一个用 Rust 编写的 Windows 桌面资源监控工具：
 
 ### 下载运行
 
-从 Releases 下载 `resources-monitor-windows-x64` 压缩包，解压后运行可执行文件即可。
+从 Releases 下载 `ResourcesMonitor-<version>-windows-x64.zip`，可用同名 `.sha256` 校验，解压后运行可执行文件即可。
 配置与历史写在用户配置/数据目录；不写注册表（开机自启选项除外，且可随时关闭）。插件 `password`/`secret` 输入与网页 token 仅保存在当前会话内存，不写入 `settings.json`。
 
 ### 从源码构建
@@ -91,6 +91,7 @@ ResourcesMonitor/
 │  ├─ PLUGIN_DEV_GUIDE.md# 插件格式与安全模型
 │  └─ FEATURE_PARITY.md  # 与同类工具的能力对照及降级说明
 ├─ docs/github-actions-ci.yml  # CI 模板（复制到 .github/workflows/ci.yml 启用）
+│  ├─ github-actions-release.yml # Release 模板（复制到 .github/workflows/release.yml 启用）
 ├─ rust-toolchain.toml   # 固定工具链版本
 └─ Cargo.toml
 ```
@@ -107,6 +108,22 @@ ResourcesMonitor/
 
 欢迎 Issue 与 PR。提交前请确保 `cargo fmt`、`cargo clippy -- -D warnings`、`cargo test`
 全部通过。CI 模板在 `docs/github-actions-ci.yml`，复制到 `.github/workflows/ci.yml` 后启用（fmt / clippy / test / Windows 构建，并校验 `assets/` 下所有 JSON）。
+
+### 发布
+
+Release 模板在 `docs/github-actions-release.yml`，复制到
+`.github/workflows/release.yml` 后启用。之后打 tag 即自动发版：
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+workflow 会在 Windows 上构建 MSVC release 二进制，打包
+`ResourcesMonitor-v0.1.0-windows-x64.zip`（exe、assets、双语 README、LICENSE）
+并生成 `.sha256` 校验文件，创建或更新对应 GitHub Release 并上传两者，
+Release notes 自动生成。也可以在 Actions 页面手动触发 Release workflow，
+输入版本号（如 `v0.1.0`）发版。
 新增指标时请同时更新 [docs/FEATURE_PARITY.md](docs/FEATURE_PARITY.md)，
 并注明数据来源接口与降级行为。
 

@@ -153,6 +153,11 @@ impl ResourcesApp {
             }
         });
         let shared_web: Shared = Arc::new(Mutex::new(SharedState::default()));
+        let initial_status = if minimized {
+            i18n.t("started_minimized").to_string()
+        } else {
+            i18n.t("collecting").to_string()
+        };
         let mut app = Self {
             settings: settings.clone(),
             settings_path,
@@ -169,11 +174,7 @@ impl ResourcesApp {
             history: HistoryStore::load(&data_dir),
             anomaly: AnomalyEngine::default(),
             page: Page::Dashboard,
-            status: if minimized {
-                "started minimized".into()
-            } else {
-                "collecting…".into()
-            },
+            status: initial_status,
             process_search: String::new(),
             process_sort: "cpu".into(),
             sensor_search: String::new(),
@@ -201,7 +202,7 @@ impl ResourcesApp {
         #[cfg(windows)]
         {
             if !settings.hide_tray_icon {
-                app.tray = create_tray();
+                app.tray = create_tray(&app.i18n);
             }
         }
         let _ = &mut settings;
@@ -213,8 +214,8 @@ impl ResourcesApp {
             *shared = self.settings.clone();
         }
         match self.settings.save(&self.settings_path) {
-            Ok(()) => self.status = "settings saved".into(),
-            Err(e) => self.status = format!("save failed: {e}"),
+            Ok(()) => self.status = self.i18n.t("settings_saved").into(),
+            Err(e) => self.status = format!("{}: {e}", self.i18n.t("save_failed")),
         }
         self.theme = self
             .themes
@@ -410,6 +411,17 @@ impl ResourcesApp {
             }
         }
     }
+    fn metric_label(&self, metric: &crate::config::MetricConfig) -> String {
+        // Default labels are English in settings; translate them unless the
+        // user customized the label.
+        let key = format!("metric.{}", metric.key);
+        let translated = self.i18n.t(&key);
+        if metric.label.is_empty() || translated != key && is_default_metric_label(metric) {
+            translated.to_string()
+        } else {
+            metric.label.clone()
+        }
+    }
     fn visible_metrics(&self, taskbar: bool) -> Vec<crate::config::MetricConfig> {
         let mut metrics: Vec<_> = self
             .settings
@@ -454,16 +466,13 @@ impl eframe::App for ResourcesApp {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.apply_window(&ctx);
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = with_opacity(self.theme.bg(), self.settings.opacity);
-        visuals.window_fill = with_opacity(self.theme.bg(), self.settings.opacity);
-        visuals.override_text_color = Some(self.theme.text_color());
-        ctx.set_visuals(visuals);
+        self.apply_style(&ctx);
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let frame = egui::Frame::new()
                 .fill(with_opacity(self.theme.bg(), self.settings.opacity))
+                .stroke(Stroke::new(1.0, with_alpha(self.theme.muted_color(), 0.35)))
                 .corner_radius(self.theme.corner_radius)
-                .inner_margin(10.0);
+                .inner_margin(12.0);
             frame.show(ui, |ui| match self.settings.mode {
                 DisplayMode::Panel => self.panel_ui(ui, &ctx, false),
                 DisplayMode::Horizontal => self.strip_ui(ui, &ctx, false),
@@ -481,6 +490,81 @@ impl eframe::App for ResourcesApp {
 }
 
 impl ResourcesApp {
+    fn apply_style(&self, ctx: &egui::Context) {
+        let theme = &self.theme;
+        let dark = luminance(theme.bg()) < 0.5;
+        let mut visuals = if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        let bg = with_opacity(theme.bg(), self.settings.opacity);
+        let panel = with_opacity(theme.panel_color(), self.settings.opacity);
+        visuals.panel_fill = bg;
+        visuals.window_fill = bg;
+        visuals.faint_bg_color = panel;
+        visuals.extreme_bg_color = blend(panel, theme.bg(), 0.45);
+        visuals.override_text_color = Some(theme.text_color());
+        visuals.weak_text_color = Some(theme.muted_color());
+        visuals.hyperlink_color = theme.accent_color();
+        visuals.selection.bg_fill = with_alpha(theme.accent_color(), 0.35);
+        visuals.selection.stroke = Stroke::new(1.0, theme.accent_color());
+        let radius = theme.corner_radius.clamp(4.0, 16.0);
+        visuals.window_corner_radius = radius.into();
+        visuals.menu_corner_radius = (radius * 0.75).into();
+        visuals.window_stroke = Stroke::new(1.0, with_alpha(theme.muted_color(), 0.35));
+        visuals.popup_shadow = egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(90),
+        };
+        let idle_fill = blend(panel, theme.text_color(), if dark { 0.06 } else { 0.03 });
+        let hover_fill = blend(panel, theme.accent_color(), 0.18);
+        let active_fill = blend(panel, theme.accent_color(), 0.30);
+        for (widget, fill, stroke_alpha) in [
+            (&mut visuals.widgets.noninteractive, panel, 0.25),
+            (&mut visuals.widgets.inactive, idle_fill, 0.30),
+            (&mut visuals.widgets.hovered, hover_fill, 0.55),
+            (&mut visuals.widgets.active, active_fill, 0.8),
+            (&mut visuals.widgets.open, hover_fill, 0.55),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            widget.bg_stroke = Stroke::new(1.0, with_alpha(theme.muted_color(), stroke_alpha));
+            widget.fg_stroke = Stroke::new(1.0, theme.text_color());
+            widget.corner_radius = (radius * 0.6).into();
+            widget.expansion = 0.0;
+        }
+        ctx.set_visuals(visuals);
+        ctx.global_style_mut(|style| {
+            let base = theme.font_size.clamp(11.0, 18.0);
+            style
+                .text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(base));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(base));
+            style.text_styles.insert(
+                egui::TextStyle::Small,
+                egui::FontId::proportional((base - 2.0).max(10.0)),
+            );
+            style.text_styles.insert(
+                egui::TextStyle::Heading,
+                egui::FontId::proportional(theme.title_size.clamp(15.0, 24.0)),
+            );
+            style
+                .text_styles
+                .insert(egui::TextStyle::Monospace, egui::FontId::monospace(base));
+            style.spacing.item_spacing = Vec2::new(theme.spacing.max(4.0), 6.0);
+            style.spacing.button_padding = Vec2::new(10.0, 5.0);
+            style.spacing.interact_size.y = 26.0;
+            style.spacing.slider_width = 180.0;
+            style.spacing.combo_width = 150.0;
+            style.spacing.scroll.bar_width = 8.0;
+            style.spacing.scroll.floating = true;
+        });
+    }
     fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, compact: bool) {
         ui.horizontal(|ui| {
             let title = ui.add(
@@ -508,23 +592,24 @@ impl ResourcesApp {
             if !compact {
                 ui.label(
                     RichText::new(format!(
-                        "{} · {} · up {}",
+                        "{} · {} · {} {}",
                         self.snapshot.hostname,
                         self.snapshot.local_ip.clone().unwrap_or_default(),
+                        self.i18n.t("uptime"),
                         format_duration(self.snapshot.uptime_secs)
                     ))
                     .color(self.theme.muted_color()),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("×").clicked() {
+                if ui.small_button("✕").clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 }
-                if ui.button("⚙").clicked() {
+                if ui.small_button("⚙").clicked() {
                     self.settings.mode = DisplayMode::Dashboard;
                     self.page = Page::Settings;
                 }
-                if ui.button("▦").clicked() {
+                if ui.small_button("▦").clicked() {
                     self.settings.mode = DisplayMode::Dashboard;
                     self.page = Page::Dashboard;
                 }
@@ -539,7 +624,7 @@ impl ResourcesApp {
             DisplayMode::Dashboard,
         ] {
             if ui
-                .selectable_label(self.settings.mode == mode, mode.label())
+                .selectable_label(self.settings.mode == mode, self.i18n.t(mode_key(mode)))
                 .clicked()
             {
                 self.settings.mode = mode;
@@ -549,7 +634,10 @@ impl ResourcesApp {
         }
         ui.separator();
         if ui
-            .checkbox(&mut self.settings.always_on_top, "Always on top")
+            .checkbox(
+                &mut self.settings.always_on_top,
+                self.i18n.t("always_on_top"),
+            )
             .changed()
         {
             self.save_settings();
@@ -557,20 +645,20 @@ impl ResourcesApp {
         if ui
             .checkbox(
                 &mut self.settings.click_through,
-                "Click through (use tray/settings to undo)",
+                self.i18n.t("click_through_hint"),
             )
             .changed()
         {
             self.save_settings();
         }
-        if ui.button("Clean memory…").clicked() {
+        if ui.button(self.i18n.t("clean_memory_menu")).clicked() {
             self.confirm = Some(ConfirmAction::CleanMemory);
             ui.close();
         }
-        if ui.button("Hide").clicked() {
+        if ui.button(self.i18n.t("hide")).clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
-        if ui.button("Exit").clicked() {
+        if ui.button(self.i18n.t("exit")).clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
@@ -590,43 +678,68 @@ impl ResourcesApp {
         }
         let metrics = self.visible_metrics(false);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut group = String::new();
+            // Group metrics into cards, preserving configured order.
+            let mut groups: Vec<(String, Vec<crate::config::MetricConfig>)> = Vec::new();
             for metric in metrics {
-                let current = metric.key.split('.').next().unwrap_or("").to_string();
-                if current != group {
-                    group = current.clone();
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(group.to_uppercase())
-                            .color(self.theme.accent_color())
-                            .strong(),
-                    );
+                let group = metric.key.split('.').next().unwrap_or("").to_string();
+                if let Some((_, items)) = groups.iter_mut().find(|(g, _)| *g == group) {
+                    items.push(metric);
+                } else {
+                    groups.push((group, vec![metric]));
                 }
-                let (value, fraction, color) = self.metric_display(&metric.key);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(if metric.label.is_empty() {
-                            &metric.key
-                        } else {
-                            &metric.label
-                        })
-                        .color(self.theme.text_color()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            }
+            for (group, items) in groups {
+                egui::Frame::new()
+                    .fill(with_opacity(
+                        self.theme.panel_color(),
+                        self.settings.opacity,
+                    ))
+                    .stroke(Stroke::new(1.0, with_alpha(self.theme.muted_color(), 0.22)))
+                    .corner_radius(self.theme.corner_radius)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
                         ui.label(
-                            RichText::new(format!("{value}{}", metric.unit))
-                                .color(color)
-                                .strong(),
+                            RichText::new(self.i18n.t(&format!("group_{group}")))
+                                .size((self.theme.font_size - 2.0).max(10.0))
+                                .strong()
+                                .color(self.theme.accent_color()),
                         );
+                        ui.add_space(2.0);
+                        for metric in &items {
+                            let (value, fraction, color) = self.metric_display(&metric.key);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(self.metric_label(metric))
+                                        .size(self.theme.font_size)
+                                        .color(self.theme.muted_color()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if !metric.unit.is_empty() {
+                                            ui.label(
+                                                RichText::new(&metric.unit)
+                                                    .size((self.theme.font_size - 2.0).max(10.0))
+                                                    .color(self.theme.muted_color()),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(value)
+                                                .family(egui::FontFamily::Monospace)
+                                                .size(self.theme.font_size + 2.0)
+                                                .strong()
+                                                .color(color),
+                                        );
+                                    },
+                                );
+                            });
+                            metric_bar(ui, fraction, color, self.theme.bar_bg());
+                            ui.add_space(3.0);
+                        }
                     });
-                });
-                let bar = egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
-                    .fill(color)
-                    .desired_height(5.0);
-                ui.add(bar);
+                ui.add_space(self.theme.spacing.max(4.0));
             }
             self.plugin_metrics_ui(ui);
-            ui.separator();
             ui.label(
                 RichText::new(&self.status)
                     .small()
@@ -677,14 +790,38 @@ impl ResourcesApp {
     }
     fn strip_metric(&mut self, ui: &mut egui::Ui, key: &str, label: &str, unit: &str) {
         let (value, _fraction, color) = self.metric_display(key);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(label).color(self.theme.muted_color()).small());
-            ui.label(
-                RichText::new(format!("{value}{unit}"))
-                    .color(color)
-                    .strong(),
-            );
-        });
+        egui::Frame::new()
+            .fill(with_opacity(
+                self.theme.panel_color(),
+                self.settings.opacity,
+            ))
+            .stroke(Stroke::new(1.0, with_alpha(self.theme.muted_color(), 0.22)))
+            .corner_radius(999.0)
+            .inner_margin(egui::Margin::symmetric(9, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(
+                        RichText::new(label)
+                            .size((self.theme.font_size - 2.0).max(10.0))
+                            .color(self.theme.muted_color()),
+                    );
+                    ui.label(
+                        RichText::new(value)
+                            .family(egui::FontFamily::Monospace)
+                            .size(self.theme.font_size)
+                            .strong()
+                            .color(color),
+                    );
+                    if !unit.is_empty() {
+                        ui.label(
+                            RichText::new(unit)
+                                .size((self.theme.font_size - 3.0).max(9.0))
+                                .color(self.theme.muted_color()),
+                        );
+                    }
+                });
+            });
     }
     fn plugin_metrics_ui(&self, ui: &mut egui::Ui) {
         if self.snapshot.plugin_metrics.is_empty() {
@@ -692,7 +829,7 @@ impl ResourcesApp {
         }
         ui.add_space(4.0);
         ui.label(
-            RichText::new("PLUGINS")
+            RichText::new(self.i18n.t("group_plugins"))
                 .color(self.theme.accent_color())
                 .strong(),
         );
@@ -733,7 +870,7 @@ impl ResourcesApp {
                 DisplayMode::Dashboard,
             ] {
                 if ui
-                    .selectable_label(self.settings.mode == mode, mode.label())
+                    .selectable_label(self.settings.mode == mode, self.i18n.t(mode_key(mode)))
                     .clicked()
                 {
                     self.settings.mode = mode;
@@ -777,7 +914,7 @@ impl ResourcesApp {
             card(
                 ui,
                 &self.theme,
-                "Memory",
+                self.i18n.t("group_mem"),
                 &format!("{:.1}%", s.memory.usage_percent()),
                 &format!(
                     "{} / {}",
@@ -804,7 +941,7 @@ impl ResourcesApp {
             card(
                 ui,
                 &self.theme,
-                "Battery",
+                self.i18n.t("group_battery"),
                 &format!("{}%", opt_f32(s.battery.percent, 0)),
                 &match s.battery.power_w {
                     Some(watts) => format!("{watts:+.1} W · {}", s.battery.source),
@@ -815,7 +952,7 @@ impl ResourcesApp {
                 card(
                     ui,
                     &self.theme,
-                    "Network",
+                    self.i18n.t("networks"),
                     &format!(
                         "↓ {} ↑ {}",
                         format_rate(net.download_bytes_per_sec),
@@ -826,7 +963,7 @@ impl ResourcesApp {
             }
         });
         ui.add_space(8.0);
-        ui.label(RichText::new("Per-core CPU").strong());
+        ui.label(RichText::new(self.i18n.t("per_core")).strong());
         ui.horizontal_wrapped(|ui| {
             for (i, usage) in s.cpu.per_core_percent.iter().enumerate() {
                 ui.vertical(|ui| {
@@ -840,10 +977,10 @@ impl ResourcesApp {
             }
         });
         ui.columns(2, |cols| {
-            cols[0].label(RichText::new("Disks").strong());
+            cols[0].label(RichText::new(self.i18n.t("disks")).strong());
             for disk in &s.disks {
                 cols[0].label(format!(
-                    "{} {} · {:.1}% used · R {} W {}",
+                    "{} {} · {:.1}% · R {} W {}",
                     disk.mount_point,
                     disk.kind,
                     disk.used_percent(),
@@ -851,7 +988,7 @@ impl ResourcesApp {
                     format_rate(disk.write_bytes_per_sec)
                 ));
             }
-            cols[1].label(RichText::new("Networks").strong());
+            cols[1].label(RichText::new(self.i18n.t("networks")).strong());
             for net in &s.networks {
                 cols[1].label(format!(
                     "{} {} · ↓ {} ↑ {}",
@@ -865,9 +1002,11 @@ impl ResourcesApp {
         let today = self.history.today();
         let session = self.history.session();
         ui.label(format!(
-            "Traffic today ↓ {} ↑ {} · session ↓ {} ↑ {}",
+            "{} ↓ {} ↑ {} · {} ↓ {} ↑ {}",
+            self.i18n.t("traffic_today"),
             format_bytes(today.download_bytes),
             format_bytes(today.upload_bytes),
+            self.i18n.t("traffic_session"),
             format_bytes(session.0),
             format_bytes(session.1)
         ));
@@ -877,9 +1016,13 @@ impl ResourcesApp {
         ui.horizontal(|ui| {
             ui.label(self.i18n.t("search"));
             ui.text_edit_singleline(&mut self.process_search);
-            for sort in ["cpu", "memory", "disk"] {
+            for (sort, label) in [
+                ("cpu", "CPU"),
+                ("memory", self.i18n.t("group_mem")),
+                ("disk", self.i18n.t("disks")),
+            ] {
                 if ui
-                    .selectable_label(self.process_sort == sort, sort)
+                    .selectable_label(self.process_sort == sort, label)
                     .clicked()
                 {
                     self.process_sort = sort.into();
@@ -900,7 +1043,15 @@ impl ResourcesApp {
             .striped(true)
             .num_columns(7)
             .show(ui, |ui| {
-                for h in ["PID", "Name", "CPU", "RAM", "Disk R/W", "Runtime", ""] {
+                for h in [
+                    "PID",
+                    self.i18n.t("col_name"),
+                    "CPU",
+                    "RAM",
+                    "Disk R/W",
+                    self.i18n.t("col_runtime"),
+                    "",
+                ] {
                     ui.strong(h);
                 }
                 ui.end_row();
@@ -945,10 +1096,14 @@ impl ResourcesApp {
                     Err(e) => e,
                 };
             }
-            if ui.button("Live").clicked() {
+            if ui.button(self.i18n.t("live")).clicked() {
                 self.replay_index = None;
             }
-            ui.label(format!("{} samples · 7-day retention", history.len()));
+            ui.label(format!(
+                "{} {}",
+                history.len(),
+                self.i18n.t("samples_retention")
+            ));
         });
         if !history.is_empty() {
             let mut index = self.replay_index.unwrap_or(history.len() - 1);
@@ -985,7 +1140,7 @@ impl ResourcesApp {
         );
         chart(
             ui,
-            "Memory %",
+            &format!("{} %", self.i18n.t("group_mem")),
             &history
                 .iter()
                 .map(|p| p.memory_percent as f64)
@@ -995,7 +1150,7 @@ impl ResourcesApp {
         );
         chart(
             ui,
-            "Network down B/s",
+            &format!("{} ↓ B/s", self.i18n.t("networks")),
             &history.iter().map(|p| p.net_down_bps).collect::<Vec<_>>(),
             0.0,
             self.theme.warn_color(),
@@ -1014,19 +1169,19 @@ impl ResourcesApp {
             ui.label(self.i18n.t("search"));
             ui.text_edit_singleline(&mut self.sensor_search);
         });
-        ui.label("Unknown values stay unavailable; source and confidence are shown instead of fabricated zeroes.");
+        ui.label(RichText::new(self.i18n.t("sensor_note")).color(self.theme.muted_color()));
         let search = self.sensor_search.to_lowercase();
         egui::Grid::new("sensors")
             .striped(true)
             .num_columns(6)
             .show(ui, |ui| {
                 for h in [
-                    "Sensor",
-                    "Value",
-                    "Category",
-                    "Source",
-                    "Confidence",
-                    "Max/Critical",
+                    self.i18n.t("col_sensor"),
+                    self.i18n.t("col_value"),
+                    self.i18n.t("col_category"),
+                    self.i18n.t("col_source"),
+                    self.i18n.t("col_confidence"),
+                    self.i18n.t("col_max_critical"),
                 ] {
                     ui.strong(h);
                 }
@@ -1062,7 +1217,7 @@ impl ResourcesApp {
             });
     }
     fn plugins_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label("Declarative JSON plugins only. Private-network URLs, oversized responses and long requests are blocked. Password/secret inputs are masked and session-only (not written to settings.json).");
+        ui.label(RichText::new(self.i18n.t("plugins_note")).color(self.theme.muted_color()));
         let dirs = asset_dirs(&self.config_dir);
         let plugin_dirs: Vec<PathBuf> = dirs.iter().map(|d| d.join("plugins")).collect();
         let refs: Vec<&std::path::Path> = plugin_dirs.iter().map(|p| p.as_path()).collect();
@@ -1087,7 +1242,7 @@ impl ResourcesApp {
                         .get(&template.id)
                         .copied()
                         .unwrap_or(false);
-                    if ui.checkbox(&mut enabled, "Enabled").changed() {
+                    if ui.checkbox(&mut enabled, self.i18n.t("enabled")).changed() {
                         self.settings
                             .plugin_enabled
                             .insert(template.id.clone(), enabled);
@@ -1107,7 +1262,7 @@ impl ResourcesApp {
                         .add(
                             egui::DragValue::new(&mut interval)
                                 .range(5..=86400)
-                                .prefix("interval s: "),
+                                .prefix(format!("{}: ", self.i18n.t("interval_s"))),
                         )
                         .changed()
                     {
@@ -1158,7 +1313,7 @@ impl ResourcesApp {
     }
     fn events_ui(&self, ui: &mut egui::Ui) {
         if self.anomaly.events.is_empty() {
-            ui.label("No anomaly events yet.");
+            ui.label(self.i18n.t("no_events"));
         }
         for event in self.anomaly.events.iter().rev() {
             ui.group(|ui| {
@@ -1174,47 +1329,51 @@ impl ResourcesApp {
     }
     fn tools_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading(self.i18n.t("speedtest"));
-        if ui.button("Run speed test (uses data)").clicked() {
+        if ui.button(self.i18n.t("run_speedtest")).clicked() {
             let (tx, rx) = mpsc::channel();
             self.speed_rx = Some(rx);
             std::thread::spawn(move || {
                 let _ = tx.send(speedtest::run());
             });
-            self.status = "speed test running…".into();
+            self.status = self.i18n.t("speedtest_running").into();
         }
         if let Some(result) = &self.speed_result {
             ui.label(format!(
-                "Latency {} ms · jitter {} ms · download {} Mbps · upload {} Mbps",
+                "{} {} ms · {} {} ms · {} {} Mbps · {} {} Mbps",
+                self.i18n.t("latency"),
                 opt_f64(result.latency_ms),
+                self.i18n.t("jitter"),
                 opt_f64(result.jitter_ms),
+                self.i18n.t("download"),
                 opt_f64(result.download_mbps),
+                self.i18n.t("upload"),
                 opt_f64(result.upload_mbps)
             ));
         }
         ui.separator();
         ui.heading(self.i18n.t("tools"));
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Task Manager").clicked() {
+            if ui.button(self.i18n.t("task_manager")).clicked() {
                 self.status = platform::open_task_manager()
                     .map(|_| "opened Task Manager".into())
                     .unwrap_or_else(|e| e);
             }
-            if ui.button("Restart Explorer…").clicked() {
+            if ui.button(self.i18n.t("restart_explorer")).clicked() {
                 self.confirm = Some(ConfirmAction::RestartExplorer);
             }
-            if ui.button("Clean Temp…").clicked() {
+            if ui.button(self.i18n.t("clean_temp")).clicked() {
                 self.confirm = Some(ConfirmAction::CleanTemp);
             }
             if ui.button(self.i18n.t("memory_clean")).clicked() {
                 self.confirm = Some(ConfirmAction::CleanMemory);
             }
             if ui
-                .checkbox(&mut self.prevent_sleep, "Prevent sleep/display off")
+                .checkbox(&mut self.prevent_sleep, self.i18n.t("prevent_sleep"))
                 .changed()
             {
                 platform::set_prevent_sleep(self.prevent_sleep);
             }
-            if ui.button("Turn off display").clicked() {
+            if ui.button(self.i18n.t("display_off")).clicked() {
                 self.status = platform::turn_off_display()
                     .map(|_| "display off requested".into())
                     .unwrap_or_else(|e| e);
@@ -1226,10 +1385,10 @@ impl ResourcesApp {
                     .range(1..=1440)
                     .suffix(" min"),
             );
-            if ui.button("Schedule shutdown…").clicked() {
+            if ui.button(self.i18n.t("schedule_shutdown")).clicked() {
                 self.confirm = Some(ConfirmAction::Shutdown(self.shutdown_minutes));
             }
-            if ui.button("Cancel shutdown").clicked() {
+            if ui.button(self.i18n.t("cancel_shutdown")).clicked() {
                 self.status = platform::cancel_shutdown()
                     .map(|_| "shutdown cancelled".into())
                     .unwrap_or_else(|e| e);
@@ -1239,16 +1398,17 @@ impl ResourcesApp {
             if ui.button(self.i18n.t("update_check")).clicked() {
                 self.check_update();
             }
-            if ui.button("Open GitHub").clicked() {
+            if ui.button(self.i18n.t("open_github")).clicked() {
                 let _ = open::that("https://github.com/S842155114/ResourcesMonitor");
             }
-            if ui.button("Hide to tray").clicked() {
+            if ui.button(self.i18n.t("hide_tray")).clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             }
         });
         ui.label(format!(
-            "ResourcesMonitor {} · MIT License · ordinary-user permissions by default",
-            env!("CARGO_PKG_VERSION")
+            "ResourcesMonitor {} · {}",
+            env!("CARGO_PKG_VERSION"),
+            self.i18n.t("about_line")
         ));
     }
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -1304,13 +1464,13 @@ impl ResourcesApp {
         changed |= ui
             .add(
                 egui::Slider::new(&mut self.settings.panel_width, 200.0..=1200.0)
-                    .text("Panel width"),
+                    .text(self.i18n.t("panel_width")),
             )
             .changed();
         changed |= ui
             .add(
                 egui::Slider::new(&mut self.settings.animation_speed, 0.02..=1.0)
-                    .text("Animation smoothing"),
+                    .text(self.i18n.t("animation")),
             )
             .changed();
         ui.horizontal_wrapped(|ui| {
@@ -1330,61 +1490,70 @@ impl ResourcesApp {
                 .checkbox(&mut self.settings.auto_hide_edge, self.i18n.t("auto_hide"))
                 .changed();
             changed |= ui
-                .checkbox(&mut self.settings.clamp_to_screen, "Clamp to screen")
+                .checkbox(
+                    &mut self.settings.clamp_to_screen,
+                    self.i18n.t("clamp_screen"),
+                )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut self.settings.taskbar_single_line,
-                    "Taskbar single line",
+                    self.i18n.t("taskbar_single"),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut self.settings.horizontal_single_line,
-                    "Horizontal single line",
+                    self.i18n.t("horizontal_single"),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut self.settings.memory_display_percent,
-                    "Memory as percent",
+                    self.i18n.t("memory_percent"),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut self.settings.ignore_smb_traffic,
-                    "Ignore SMB traffic (advisory)",
+                    self.i18n.t("ignore_smb"),
                 )
                 .changed();
             changed |= ui
-                .checkbox(&mut self.settings.fps_enabled, "FPS via PresentMon")
+                .checkbox(
+                    &mut self.settings.fps_enabled,
+                    self.i18n.t("fps_presentmon"),
+                )
                 .changed();
             changed |= ui
-                .checkbox(&mut self.settings.auto_check_update, "Auto-check updates")
+                .checkbox(
+                    &mut self.settings.auto_check_update,
+                    self.i18n.t("auto_update"),
+                )
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("PresentMon.exe path");
+            ui.label(self.i18n.t("presentmon_path"));
             changed |= ui
                 .text_edit_singleline(&mut self.settings.presentmon_path)
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Sensor bridge JSON");
+            ui.label(self.i18n.t("sensor_bridge"));
             changed |= ui
                 .text_edit_singleline(&mut self.settings.sensor_bridge_path)
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Preferred network");
+            ui.label(self.i18n.t("preferred_network"));
             changed |= ui
                 .text_edit_singleline(&mut self.settings.preferred_network)
                 .changed();
-            ui.label("disk");
+            ui.label(self.i18n.t("preferred_disk"));
             changed |= ui
                 .text_edit_singleline(&mut self.settings.preferred_disk)
                 .changed();
-            ui.label("GPU");
+            ui.label(self.i18n.t("preferred_gpu"));
             changed |= ui
                 .text_edit_singleline(&mut self.settings.preferred_gpu)
                 .changed();
@@ -1405,40 +1574,40 @@ impl ResourcesApp {
         ui.separator();
         ui.heading(self.i18n.t("web_server"));
         changed |= ui
-            .checkbox(&mut self.settings.web_enabled, "Enabled (read-only API)")
+            .checkbox(&mut self.settings.web_enabled, self.i18n.t("web_enabled"))
             .changed();
         ui.horizontal(|ui| {
-            ui.label("Bind");
+            ui.label(self.i18n.t("bind"));
             changed |= ui
                 .text_edit_singleline(&mut self.settings.web_bind)
                 .changed();
-            ui.label("Port");
+            ui.label(self.i18n.t("port"));
             changed |= ui
                 .add(egui::DragValue::new(&mut self.settings.web_port).range(1024..=65535))
                 .changed();
         });
-        ui.label("Default bind is 127.0.0.1. Binding 0.0.0.0 exposes metrics to your LAN; token is still required.");
+        ui.label(RichText::new(self.i18n.t("web_note")).color(self.theme.muted_color()));
         ui.horizontal(|ui| {
-            if ui.button("Start/restart web").clicked() {
+            if ui.button(self.i18n.t("web_start")).clicked() {
                 self.web = None;
                 self.start_web();
             }
-            if ui.button("Stop web").clicked() {
+            if ui.button(self.i18n.t("web_stop")).clicked() {
                 self.web = None;
-                self.status = "web server stopped".into();
+                self.status = self.i18n.t("web_stopped").into();
             }
             if let Some(web) = &self.web
-                && ui.button("Open web monitor").clicked()
+                && ui.button(self.i18n.t("web_open")).clicked()
             {
                 let _ = open::that(&web.address);
             }
         });
         ui.separator();
-        ui.heading("Thresholds & alerts");
+        ui.heading(self.i18n.t("thresholds_alerts"));
         changed |= ui
             .checkbox(
                 &mut self.settings.alert_temp_enabled,
-                "High-temperature alert",
+                self.i18n.t("temp_alert"),
             )
             .changed();
         changed |= ui
@@ -1448,7 +1617,7 @@ impl ResourcesApp {
             )
             .changed();
         ui.horizontal(|ui| {
-            ui.label("Load warn/crit");
+            ui.label(self.i18n.t("load_warn_crit"));
             changed |= ui
                 .add(egui::DragValue::new(
                     &mut self.settings.thresholds.load_warn,
@@ -1461,7 +1630,7 @@ impl ResourcesApp {
                 .changed();
         });
         ui.horizontal(|ui| {
-            ui.label("Temp warn/crit");
+            ui.label(self.i18n.t("temp_warn_crit"));
             changed |= ui
                 .add(egui::DragValue::new(
                     &mut self.settings.thresholds.temp_warn,
@@ -1479,20 +1648,22 @@ impl ResourcesApp {
                 ui.label(&rule.metric);
                 ui.label(&rule.operator);
                 changed |= ui.add(egui::DragValue::new(&mut rule.threshold)).changed();
-                ui.label("for");
+                ui.label(self.i18n.t("for_duration"));
                 changed |= ui
                     .add(egui::DragValue::new(&mut rule.duration_secs).suffix("s"))
                     .changed();
             });
         }
         ui.separator();
-        ui.heading("Metrics (visibility, alias, unit, order)");
+        ui.heading(self.i18n.t("metrics_config"));
         let mut move_request: Option<(usize, i32)> = None;
         for (index, metric) in self.settings.metrics.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut metric.visible_panel, "panel").changed();
                 changed |= ui
-                    .checkbox(&mut metric.visible_taskbar, "taskbar")
+                    .checkbox(&mut metric.visible_panel, self.i18n.t("visible_panel"))
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut metric.visible_taskbar, self.i18n.t("visible_taskbar"))
                     .changed();
                 ui.label(&metric.key);
                 changed |= ui.text_edit_singleline(&mut metric.label).changed();
@@ -1523,22 +1694,22 @@ impl ResourcesApp {
         }
     }
     fn theme_editor_ui(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
-        ui.heading("Theme editor");
+        ui.heading(self.i18n.t("theme_editor"));
         let mut theme = self.theme.clone();
         ui.horizontal(|ui| {
-            ui.label("Name");
+            ui.label(self.i18n.t("theme_name"));
             *changed |= ui.text_edit_singleline(&mut theme.name).changed();
         });
         for (label, field) in [
-            ("Background", &mut theme.background),
-            ("Panel", &mut theme.panel),
-            ("Text", &mut theme.text),
-            ("Muted", &mut theme.muted),
-            ("Accent", &mut theme.accent),
-            ("Safe", &mut theme.safe),
-            ("Warn", &mut theme.warn),
-            ("Crit", &mut theme.crit),
-            ("Bar", &mut theme.bar_background),
+            (self.i18n.t("color_background"), &mut theme.background),
+            (self.i18n.t("color_panel"), &mut theme.panel),
+            (self.i18n.t("color_text"), &mut theme.text),
+            (self.i18n.t("color_muted"), &mut theme.muted),
+            (self.i18n.t("color_accent"), &mut theme.accent),
+            (self.i18n.t("color_safe"), &mut theme.safe),
+            (self.i18n.t("color_warn"), &mut theme.warn),
+            (self.i18n.t("color_crit"), &mut theme.crit),
+            (self.i18n.t("color_bar"), &mut theme.bar_background),
         ] {
             ui.horizontal(|ui| {
                 ui.label(label);
@@ -1551,13 +1722,21 @@ impl ResourcesApp {
             });
         }
         *changed |= ui
-            .add(egui::Slider::new(&mut theme.corner_radius, 0.0..=28.0).text("Corner radius"))
+            .add(
+                egui::Slider::new(&mut theme.corner_radius, 0.0..=28.0)
+                    .text(self.i18n.t("corner_radius")),
+            )
             .changed();
         *changed |= ui
-            .add(egui::Slider::new(&mut theme.row_height, 24.0..=56.0).text("Row height"))
+            .add(
+                egui::Slider::new(&mut theme.row_height, 24.0..=56.0)
+                    .text(self.i18n.t("row_height")),
+            )
             .changed();
         *changed |= ui
-            .add(egui::Slider::new(&mut theme.font_size, 10.0..=20.0).text("Font size"))
+            .add(
+                egui::Slider::new(&mut theme.font_size, 10.0..=20.0).text(self.i18n.t("font_size")),
+            )
             .changed();
         if theme.name != self.theme.name
             || theme.background != self.theme.background
@@ -1573,7 +1752,7 @@ impl ResourcesApp {
             }
             self.settings.theme = theme.name.clone();
         }
-        if ui.button("Save theme JSON").clicked() {
+        if ui.button(self.i18n.t("save_theme")).clicked() {
             let dir = self.config_dir.join("themes");
             self.status = match theme.save(&dir) {
                 Ok(()) => format!("theme saved to {}", dir.display()),
@@ -1586,11 +1765,11 @@ impl ResourcesApp {
             return;
         };
         let (title,body)=match &action{
-            ConfirmAction::KillProcess(pid,_,name)=>("End process?",format!("End {name} (PID {pid})? Unsaved work in that process may be lost.")),
-            ConfirmAction::RestartExplorer=>("Restart Explorer?","Desktop/taskbar will disappear briefly.".into()),
-            ConfirmAction::CleanTemp=>("Clean Temp?","Delete files under your user Temp directory where possible.".into()),
-            ConfirmAction::Shutdown(minutes)=>("Schedule shutdown?",format!("Windows will shut down in {minutes} minutes. You can cancel from Toolbox.")),
-            ConfirmAction::CleanMemory=>("Clean memory?","Trim working sets of accessible processes. This moves pages to standby/pagefile; it does not truly free RAM and can cause temporary slowdowns.".into()),
+            ConfirmAction::KillProcess(pid,_,name)=>(self.i18n.t("confirm_end_process"),format!("End {name} (PID {pid})? Unsaved work in that process may be lost.")),
+            ConfirmAction::RestartExplorer=>(self.i18n.t("confirm_restart_explorer"),"Desktop/taskbar will disappear briefly.".into()),
+            ConfirmAction::CleanTemp=>(self.i18n.t("confirm_clean_temp"),"Delete files under your user Temp directory where possible.".into()),
+            ConfirmAction::Shutdown(minutes)=>(self.i18n.t("confirm_shutdown"),format!("Windows will shut down in {minutes} minutes. You can cancel from Toolbox.")),
+            ConfirmAction::CleanMemory=>(self.i18n.t("confirm_clean_memory"),"Trim working sets of accessible processes. This moves pages to standby/pagefile; it does not truly free RAM and can cause temporary slowdowns.".into()),
         };
         let mut open = true;
         let mut confirmed = false;
@@ -1660,31 +1839,117 @@ fn with_opacity(color: Color32, opacity: f32) -> Color32 {
 fn card(ui: &mut egui::Ui, theme: &Theme, title: &str, value: &str, subtitle: &str) {
     egui::Frame::new()
         .fill(theme.panel_color())
+        .stroke(Stroke::new(1.0, with_alpha(theme.muted_color(), 0.25)))
         .corner_radius(theme.corner_radius)
-        .inner_margin(12.0)
+        .inner_margin(egui::Margin::symmetric(14, 11))
         .show(ui, |ui| {
-            ui.set_min_width(150.0);
-            ui.label(RichText::new(title).color(theme.muted_color()));
+            ui.set_min_width(168.0);
+            ui.label(
+                RichText::new(title)
+                    .size((theme.font_size - 2.0).max(10.0))
+                    .strong()
+                    .color(theme.muted_color()),
+            );
             ui.label(
                 RichText::new(value)
-                    .size(24.0)
+                    .family(egui::FontFamily::Monospace)
+                    .size(26.0)
                     .strong()
                     .color(theme.text_color()),
             );
-            ui.label(RichText::new(subtitle).small().color(theme.muted_color()));
+            ui.label(
+                RichText::new(subtitle)
+                    .size((theme.font_size - 2.0).max(10.0))
+                    .color(theme.muted_color()),
+            );
         });
+}
+fn metric_bar(ui: &mut egui::Ui, fraction: f32, color: Color32, track: Color32) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, with_alpha(track, 0.85));
+    let filled = fraction.clamp(0.0, 1.0);
+    if filled > 0.0 {
+        let mut fill_rect = rect;
+        fill_rect.set_width((rect.width() * filled).max(6.0));
+        painter.rect_filled(fill_rect, 3.0, color);
+    }
+}
+fn with_alpha(color: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * alpha.clamp(0.0, 1.0)) as u8,
+    )
+}
+fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+fn luminance(color: Color32) -> f32 {
+    (0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32) / 255.0
+}
+fn mode_key(mode: DisplayMode) -> &'static str {
+    match mode {
+        DisplayMode::Panel => "panel",
+        DisplayMode::Horizontal => "horizontal",
+        DisplayMode::Taskbar => "taskbar",
+        DisplayMode::Dashboard => "dashboard",
+    }
+}
+fn is_default_metric_label(metric: &crate::config::MetricConfig) -> bool {
+    matches!(
+        (metric.key.as_str(), metric.label.as_str()),
+        ("cpu.load", "CPU Load")
+            | ("cpu.temp", "CPU Temperature")
+            | ("cpu.clock", "CPU Clock")
+            | ("cpu.power", "CPU Power")
+            | ("cpu.fan", "CPU Fan")
+            | ("cpu.pump", "Pump")
+            | ("gpu.load", "GPU Load")
+            | ("gpu.temp", "GPU Temperature")
+            | ("gpu.vram", "VRAM")
+            | ("gpu.clock", "GPU Clock")
+            | ("gpu.power", "GPU Power")
+            | ("gpu.fan", "GPU Fan")
+            | ("mem.load", "Memory")
+            | ("disk.read", "Disk Read")
+            | ("disk.write", "Disk Write")
+            | ("disk.temp", "Disk Temperature")
+            | ("disk.activity", "Disk Activity")
+            | ("net.down", "Download")
+            | ("net.up", "Upload")
+            | ("battery.percent", "Battery")
+            | ("battery.power", "Battery Power")
+            | ("fps", "FPS")
+            | ("mobo.temp", "Motherboard")
+            | ("case.fan", "Case Fan")
+    )
 }
 fn chart(ui: &mut egui::Ui, label: &str, values: &[f64], fixed_max: f64, color: Color32) {
     ui.label(RichText::new(label).strong());
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_stroke(
-        rect,
-        4.0,
-        Stroke::new(1.0, Color32::GRAY),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(rect, 8.0, Color32::from_black_alpha(36));
+    for i in 1..4 {
+        let y = rect.top() + rect.height() * i as f32 / 4.0;
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + 6.0, y),
+                egui::pos2(rect.right() - 6.0, y),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(18)),
+        );
+    }
     if values.len() < 2 {
         return;
     }
@@ -1693,16 +1958,28 @@ fn chart(ui: &mut egui::Ui, label: &str, values: &[f64], fixed_max: f64, color: 
     } else {
         values.iter().copied().fold(1.0, f64::max)
     };
+    let inner = rect.shrink(6.0);
     let points: Vec<egui::Pos2> = values
         .iter()
         .enumerate()
         .map(|(i, v)| {
-            let x = rect.left() + rect.width() * i as f32 / (values.len() - 1) as f32;
-            let y = rect.bottom() - rect.height() * (v / max).clamp(0.0, 1.0) as f32;
+            let x = inner.left() + inner.width() * i as f32 / (values.len() - 1) as f32;
+            let y = inner.bottom() - inner.height() * (v / max).clamp(0.0, 1.0) as f32;
             egui::pos2(x, y)
         })
         .collect();
-    painter.add(egui::Shape::line(points, Stroke::new(2.0, color)));
+    let mut area = points.clone();
+    area.push(egui::pos2(inner.right(), inner.bottom()));
+    area.push(egui::pos2(inner.left(), inner.bottom()));
+    painter.add(egui::Shape::convex_polygon(
+        area,
+        with_alpha(color, 0.16),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::line(points.clone(), Stroke::new(2.0, color)));
+    if let Some(last) = points.last() {
+        painter.circle_filled(*last, 3.0, color);
+    }
     if response.hovered() {
         response.on_hover_text(format!("max {max:.1}"));
     }
@@ -1790,25 +2067,25 @@ fn opt_f64(value: Option<f64>) -> String {
 }
 
 #[cfg(windows)]
-fn create_tray() -> Option<tray_icon::TrayIcon> {
+fn create_tray(i18n: &I18n) -> Option<tray_icon::TrayIcon> {
     use tray_icon::{
         Icon, TrayIconBuilder,
         menu::{Menu, MenuItem, PredefinedMenuItem},
     };
     let menu = Menu::new();
     let items = [
-        MenuItem::with_id("show", "Show", true, None),
-        MenuItem::with_id("dashboard", "Dashboard", true, None),
-        MenuItem::with_id("panel", "Panel mode", true, None),
-        MenuItem::with_id("taskbar", "Taskbar mode", true, None),
-        MenuItem::with_id("settings", "Settings", true, None),
-        MenuItem::with_id("clean", "Clean memory…", true, None),
+        MenuItem::with_id("show", i18n.t("show"), true, None),
+        MenuItem::with_id("dashboard", i18n.t("dashboard"), true, None),
+        MenuItem::with_id("panel", i18n.t("panel"), true, None),
+        MenuItem::with_id("taskbar", i18n.t("taskbar"), true, None),
+        MenuItem::with_id("settings", i18n.t("settings"), true, None),
+        MenuItem::with_id("clean", i18n.t("clean_memory_menu"), true, None),
     ];
     for item in &items {
         let _ = menu.append(item);
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&MenuItem::with_id("exit", "Exit", true, None));
+    let _ = menu.append(&MenuItem::with_id("exit", i18n.t("exit"), true, None));
     let mut rgba = Vec::with_capacity(32 * 32 * 4);
     for y in 0..32 {
         for x in 0..32 {

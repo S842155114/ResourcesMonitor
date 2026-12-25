@@ -83,6 +83,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "ResourcesMonitor",
         options,
-        Box::new(move |_cc| Ok(Box::new(ResourcesApp::new(minimized)))),
+        Box::new(move |cc| {
+            // egui ships no CJK glyphs; load a system font so Chinese
+            // text does not render as tofu boxes.
+            let _ = resources_monitor::fonts::install_cjk_font(&cc.egui_ctx);
+            Ok(Box::new(ResourcesApp::new(minimized)))
+        }),
     )
 }

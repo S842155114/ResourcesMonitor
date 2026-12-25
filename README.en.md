@@ -49,8 +49,8 @@ beats invented data.
 
 ### Download
 
-Grab the `resources-monitor-windows-x64` archive from Releases, extract, and run the
-executable. Configuration and history live in the user config/data directories; nothing is written to the registry except the optional "start with Windows" entry. Plugin `password`/`secret` inputs and the web token are session-only and are not written to `settings.json`.
+Grab `ResourcesMonitor-<version>-windows-x64.zip` from Releases (verify it
+against the matching `.sha256` file), extract, and run the executable. Configuration and history live in the user config/data directories; nothing is written to the registry except the optional "start with Windows" entry. Plugin `password`/`secret` inputs and the web token are session-only and are not written to `settings.json`.
 
 ### Build from source
 
@@ -126,3 +126,23 @@ degradation behaviour.
 ## License
 
 [MIT](LICENSE)
+
+
+## Releasing
+
+The release workflow template lives in `docs/github-actions-release.yml`;
+copy it to `.github/workflows/release.yml` to enable it. Tagging then
+publishes automatically:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The workflow builds the Windows x64 MSVC release binary, packages
+`ResourcesMonitor-v0.1.0-windows-x64.zip` (exe, assets, both READMEs,
+LICENSE) with a `.sha256` checksum, and creates or updates the GitHub
+Release with auto-generated notes. It can also be run manually from the
+Actions tab with a version input such as `v0.1.0`. The CI template in
+`docs/github-actions-ci.yml` (copy to `.github/workflows/ci.yml`) covers
+fmt/clippy/test and a Windows build on every push.

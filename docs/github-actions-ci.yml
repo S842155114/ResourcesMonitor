@@ -1,3 +1,7 @@
+# CI workflow template. Copy to .github/workflows/ci.yml to enable.
+# For publishing builds to GitHub Releases, see github-actions-release.yml
+# (copy to .github/workflows/release.yml; tagging v* then auto-releases).
+
 name: CI
 
 on:
