@@ -233,6 +233,7 @@ pub fn default_metrics() -> Vec<MetricConfig> {
         MetricConfig::new("net.down", "Download", "↓", "/s", 50),
         MetricConfig::new("net.up", "Upload", "↑", "/s", 51),
         MetricConfig::new("battery.percent", "Battery", "BAT", "%", 60),
+        MetricConfig::new("battery.power", "Battery Power", "BPWR", "W", 61),
         MetricConfig::new("fps", "FPS", "FPS", "", 70),
         MetricConfig::new("mobo.temp", "Motherboard", "MB", "°C", 80),
         MetricConfig::new("case.fan", "Case Fan", "CASE", "RPM", 81),

@@ -478,6 +478,14 @@ fn add_derived_sensors(snap: &mut Snapshot) {
         &snap.battery.source,
     );
     add(
+        "battery.power",
+        "Battery Power",
+        "battery",
+        snap.battery.power_w.map(|v| v as f64),
+        "W",
+        &snap.battery.source,
+    );
+    add(
         "fps",
         "FPS",
         "fps",

@@ -218,6 +218,11 @@ pub fn prometheus(snapshot: Option<&Snapshot>) -> String {
         s.battery.percent.map(|v| v as f64),
     );
     gauge(
+        "resources_battery_power_watts",
+        "Battery power watts (positive charging, negative discharging)",
+        s.battery.power_w.map(|v| v as f64),
+    );
+    gauge(
         "resources_fps",
         "Frames per second",
         s.fps.fps.map(|v| v as f64),

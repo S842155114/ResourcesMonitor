@@ -806,7 +806,10 @@ impl ResourcesApp {
                 &self.theme,
                 "Battery",
                 &format!("{}%", opt_f32(s.battery.percent, 0)),
-                &s.battery.source,
+                &match s.battery.power_w {
+                    Some(watts) => format!("{watts:+.1} W · {}", s.battery.source),
+                    None => s.battery.source.clone(),
+                },
             );
             if let Some(net) = s.primary_network() {
                 card(
@@ -1727,6 +1730,8 @@ fn format_metric(key: &str, value: f64, snapshot: &Snapshot, settings: &Settings
             (format!("{value:.0}"), (value / 110.0) as f32)
         }
         "cpu.clock" | "gpu.clock" => (format!("{value:.0}"), (value / 6000.0) as f32),
+        // Signed: positive while charging, negative while discharging.
+        "battery.power" => (format!("{value:+.1}"), (value.abs() / 100.0) as f32),
         "cpu.power" => (
             format!("{value:.0}"),
             (value / settings.recorded_max_cpu_power_w.max(1.0) as f64) as f32,

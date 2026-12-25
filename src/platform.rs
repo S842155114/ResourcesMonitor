@@ -11,9 +11,35 @@ pub fn local_ip() -> Option<String> {
     socket.local_addr().ok().map(|a| a.ip().to_string())
 }
 
+/// Convert a `SYSTEM_BATTERY_STATE.Rate` value to signed watts. The rate is
+/// in milliwatts, positive while charging and negative while discharging;
+/// `i32::MIN` (`0x8000_0000`) is the documented "unknown rate" sentinel and
+/// must stay unavailable rather than becoming a huge negative wattage.
+pub fn battery_rate_watts(rate_mw: i32) -> Option<f32> {
+    if rate_mw == i32::MIN {
+        None
+    } else {
+        Some(rate_mw as f32 / 1000.0)
+    }
+}
+
+/// Battery percent from `SYSTEM_BATTERY_STATE` capacities (milliwatt-hours).
+/// `u32::MAX` means unknown and a zero/absent full capacity cannot produce a
+/// percentage; both stay unavailable instead of fabricating a value.
+pub fn battery_percent_from_capacity(remaining_mwh: u32, max_mwh: u32) -> Option<f32> {
+    if remaining_mwh == u32::MAX || max_mwh == u32::MAX || max_mwh == 0 {
+        None
+    } else {
+        Some((remaining_mwh as f32 * 100.0 / max_mwh as f32).clamp(0.0, 100.0))
+    }
+}
+
 #[cfg(windows)]
 pub fn battery() -> BatteryInfo {
-    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows::Win32::System::Power::{
+        CallNtPowerInformation, GetSystemPowerStatus, SYSTEM_BATTERY_STATE, SYSTEM_POWER_STATUS,
+        SystemBatteryState,
+    };
     let mut status = SYSTEM_POWER_STATUS::default();
     let ok = unsafe { GetSystemPowerStatus(&mut status) }.is_ok();
     if !ok {
@@ -23,7 +49,7 @@ pub fn battery() -> BatteryInfo {
         };
     }
     let no_battery = status.BatteryFlag & 128 != 0;
-    BatteryInfo {
+    let mut info = BatteryInfo {
         present: !no_battery,
         percent: if status.BatteryLifePercent == 255 {
             None
@@ -45,7 +71,37 @@ pub fn battery() -> BatteryInfo {
         voltage_v: None,
         current_a: None,
         source: "GetSystemPowerStatus".into(),
+    };
+    if no_battery {
+        return info;
     }
+    // GetSystemPowerStatus has no electrical readings; SystemBatteryState
+    // adds the signed charge/discharge rate (mW) plus capacities. Voltage
+    // and current are still not exposed by either API and stay None.
+    let mut state = SYSTEM_BATTERY_STATE::default();
+    // SAFETY: state is a valid SYSTEM_BATTERY_STATE out-buffer and the
+    // length matches its size; no input buffer is used for this level.
+    let nt_status = unsafe {
+        CallNtPowerInformation(
+            SystemBatteryState,
+            None,
+            0,
+            Some(&mut state as *mut SYSTEM_BATTERY_STATE as *mut core::ffi::c_void),
+            std::mem::size_of::<SYSTEM_BATTERY_STATE>() as u32,
+        )
+    };
+    if nt_status.0 == 0 && state.BatteryPresent != 0 {
+        info.power_w = battery_rate_watts(state.Rate as i32);
+        if info.percent.is_none() {
+            info.percent =
+                battery_percent_from_capacity(state.RemainingCapacity, state.MaxCapacity);
+        }
+        if info.seconds_remaining.is_none() && state.EstimatedTime != u32::MAX {
+            info.seconds_remaining = Some(state.EstimatedTime as u64);
+        }
+        info.source = "GetSystemPowerStatus + CallNtPowerInformation(SystemBatteryState)".into();
+    }
+    info
 }
 #[cfg(not(windows))]
 pub fn battery() -> BatteryInfo {
@@ -804,6 +860,33 @@ pub fn acquire_single_instance() -> bool {
 #[cfg(not(windows))]
 pub fn acquire_single_instance() -> bool {
     true
+}
+
+#[cfg(test)]
+mod battery_tests {
+    use super::{battery_percent_from_capacity, battery_rate_watts};
+
+    #[test]
+    fn rate_converts_signed_milliwatts() {
+        assert_eq!(battery_rate_watts(12_500), Some(12.5));
+        assert_eq!(battery_rate_watts(-8_250), Some(-8.25));
+        assert_eq!(battery_rate_watts(0), Some(0.0));
+    }
+
+    #[test]
+    fn unknown_rate_sentinel_is_unavailable() {
+        assert_eq!(battery_rate_watts(i32::MIN), None);
+    }
+
+    #[test]
+    fn percent_from_capacity() {
+        assert_eq!(battery_percent_from_capacity(25_000, 50_000), Some(50.0));
+        // Remaining above the reported max (calibration drift) clamps.
+        assert_eq!(battery_percent_from_capacity(55_000, 50_000), Some(100.0));
+        assert_eq!(battery_percent_from_capacity(u32::MAX, 50_000), None);
+        assert_eq!(battery_percent_from_capacity(25_000, u32::MAX), None);
+        assert_eq!(battery_percent_from_capacity(25_000, 0), None);
+    }
 }
 
 #[cfg(test)]

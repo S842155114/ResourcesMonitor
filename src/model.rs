@@ -279,6 +279,7 @@ impl Snapshot {
             "net.down" => net.map(|n| n.download_bytes_per_sec),
             "net.up" => net.map(|n| n.upload_bytes_per_sec),
             "battery.percent" => self.battery.percent.map(|v| v as f64),
+            "battery.power" => self.battery.power_w.map(|v| v as f64),
             "fps" => self.fps.fps.map(|v| v as f64),
             "mobo.temp" => self.motherboard_temperature_c.map(|v| v as f64),
             "case.fan" => self.case_fan_rpm.map(|v| v as f64),

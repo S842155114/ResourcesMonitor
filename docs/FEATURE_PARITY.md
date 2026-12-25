@@ -40,7 +40,7 @@ Status legend:
 | Cumulative traffic (session / today) | ✅ | Integrated from counters; resets are detected, not shown as spikes. "Today" requires the app (or its counter history) to have been running — gaps are labelled, not back-filled. |
 | GPU utilisation | 🟡 | sysinfo GPU basics (DXGI/PDH on Windows) plus NVML/sensor-bridge enhancement where available. |
 | VRAM used / total | 🟡 | sysinfo/NVML where exposed; shared-memory GPUs may report no dedicated VRAM — unavailable, not 0. |
-| Battery level / charge state | 🟡 | Windows `GetSystemPowerStatus` basics; power/voltage/current are `None` on Windows in this release (Linux sysfs may provide some). Battery IOCTL/WMI health is not implemented. |
+| Battery level / charge state | 🟡 | Windows `GetSystemPowerStatus` basics plus `CallNtPowerInformation(SystemBatteryState)`: signed charge/discharge power in watts (positive charging, negative discharging; the `0x8000_0000` unknown-rate sentinel stays unavailable), capacity-based percent and estimated time as fallbacks. Voltage/current remain `None` on Windows (Linux sysfs may provide some). Battery IOCTL/WMI health is not implemented. |
 | Hostname / local IP / uptime | ✅ | sysinfo + local interface selection. Thread/handle totals are not claimed. |
 
 ## Hardware sensors — the honest part
