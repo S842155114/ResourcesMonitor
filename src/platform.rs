@@ -717,6 +717,56 @@ pub fn restart_explorer() -> Result<(), String> {
         Err("only supported on Windows".into())
     }
 }
+/// Argument for `explorer.exe /select,<path>`: opens the containing folder
+/// with the file itself selected. Paths containing spaces need no extra
+/// quoting here because the whole argument is passed as a single argv entry.
+#[cfg(any(windows, test))]
+pub fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,{}", path.display())
+}
+
+/// Reveal a process executable in the system file manager. An empty path
+/// (executable unknown, e.g. a protected system process) or a file that has
+/// since been deleted is reported as an error instead of opening some
+/// unrelated default folder.
+pub fn open_file_location(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("process executable path is unavailable".into());
+    }
+    if !path.exists() {
+        return Err(format!("file no longer exists: {}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        // explorer.exe exits with code 1 even on success, so only spawn it.
+        Command::new("explorer.exe")
+            .arg(explorer_select_arg(path))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(path);
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
 pub fn clean_temp() -> Result<String, String> {
     let temp = std::env::temp_dir();
     let mut files = 0u64;
@@ -910,5 +960,25 @@ mod disk_activity_tests {
         assert!(match_disk_activity("F:\\", &data).is_none());
         assert!(match_disk_activity("/", &data).is_none());
         assert!(match_disk_activity("", &data).is_none());
+    }
+}
+
+#[cfg(test)]
+mod open_file_location_tests {
+    use super::{explorer_select_arg, open_file_location};
+    use std::path::Path;
+
+    #[test]
+    fn select_arg_keeps_spaces_in_one_argument() {
+        assert_eq!(
+            explorer_select_arg(Path::new(r"C:\Program Files\App\app.exe")),
+            r"/select,C:\Program Files\App\app.exe"
+        );
+    }
+
+    #[test]
+    fn empty_and_missing_paths_are_errors() {
+        assert!(open_file_location(Path::new("")).is_err());
+        assert!(open_file_location(Path::new("/definitely/not/here/app.exe")).is_err());
     }
 }

@@ -1065,8 +1065,52 @@ impl ResourcesApp {
                     .take(120)
                 {
                     ui.label(process.pid.to_string());
-                    ui.label(&process.name)
+                    let name_response = ui
+                        .add(egui::Label::new(&process.name).sense(egui::Sense::click()))
                         .on_hover_text(process.exe.clone().unwrap_or_default());
+                    let (pid, start_time, name, exe) = (
+                        process.pid,
+                        process.start_time,
+                        process.name.clone(),
+                        process.exe.clone(),
+                    );
+                    name_response.context_menu(|ui| {
+                        if ui.button(self.i18n.t("copy_pid")).clicked() {
+                            ui.ctx().copy_text(pid.to_string());
+                            self.status = format!("{}: {pid}", self.i18n.t("copied"));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(exe.is_some(), egui::Button::new(self.i18n.t("copy_path")))
+                            .clicked()
+                            && let Some(path) = &exe
+                        {
+                            ui.ctx().copy_text(path.clone());
+                            self.status = format!("{}: {path}", self.i18n.t("copied"));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                exe.is_some(),
+                                egui::Button::new(self.i18n.t("open_file_location")),
+                            )
+                            .clicked()
+                            && let Some(path) = &exe
+                        {
+                            self.status =
+                                match platform::open_file_location(std::path::Path::new(path)) {
+                                    Ok(()) => path.clone(),
+                                    Err(e) => e,
+                                };
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(self.i18n.t("kill_process")).clicked() {
+                            self.confirm =
+                                Some(ConfirmAction::KillProcess(pid, start_time, name.clone()));
+                            ui.close();
+                        }
+                    });
                     ui.label(format!("{:.1}%", process.cpu_percent));
                     ui.label(format_bytes(process.memory_bytes));
                     ui.label(format!(
