@@ -81,6 +81,7 @@ system, it stays off.
 | Substitute: taskbar strip + panel | ✅ | Borderless always-on-top strip positioned above/over the taskbar, plus vertical/horizontal/dashboard modes, opacity/scale/click-through/edge auto-hide. Not a Shell child window. |
 | Start with Windows | ✅ | Opt-in; the only registry write the app performs, removable in settings. |
 | Global hotkey to show/hide panel | ✅ | `RegisterHotKey`, default `Ctrl+Alt+M`, configurable/disableable in Settings; conflicts reported in the status line, tray remains the fallback. |
+| Throttled collection while hidden | ✅ | Hidden-to-tray/minimized windows collect at the configurable hidden interval (default 5 s, never faster than the visible rate); showing the window collects immediately, and the web monitor keeps the visible rate. Visibility is checked against the OS window state on Windows, since egui runs no UI pass while minimized. |
 | Desktop widget mode (behind icons) | ❌ | No supported API; not emulated via shell hacks. |
 
 ## Process management
@@ -92,7 +93,7 @@ system, it stays off.
 | Per-process network throughput | ❌ current release | Not collected; adapter totals remain available. No estimated attribution. |
 | Per-process GPU usage | ❌ current release | Not collected. |
 | End process | ✅ | Confirmation plus PID + start-time identity check. Process-tree kill is not implemented. Never triggered by plugins or alerts. |
-| Open file location, copy PID/path/command line | ❌ current release | Exe path is shown on hover only; open/copy/command-line actions are not implemented. |
+| Open file location, copy PID/path | ✅ | Process row context menu: copy PID, copy exe path, open file location (Explorer select), end process; path actions disabled when the exe path is unknown. Copy command line is not implemented. |
 | Set priority / affinity | ❌ current release | Not implemented. |
 
 ## Presentation and customisation

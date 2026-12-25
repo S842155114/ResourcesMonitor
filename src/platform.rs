@@ -990,6 +990,28 @@ pub fn acquire_single_instance() -> bool {
     true
 }
 
+/// Whether the app's own window is currently shown (not hidden to tray,
+/// not minimized). Queried from the collector thread because egui runs no
+/// UI pass while a window is minimized/occluded, so UI-side state alone
+/// cannot observe those transitions. `None` when unknown (no handle yet,
+/// or non-Windows), in which case callers fall back to UI-tracked state.
+#[cfg(windows)]
+pub fn window_is_visible(hwnd: isize) -> Option<bool> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    if hwnd == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: IsWindowVisible/IsIconic accept any handle value and simply
+    // report false for a stale/invalid one; the handle is only read.
+    Some(unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() })
+}
+#[cfg(not(windows))]
+pub fn window_is_visible(_hwnd: isize) -> Option<bool> {
+    None
+}
+
 #[cfg(test)]
 mod battery_tests {
     use super::{battery_percent_from_capacity, battery_rate_watts};

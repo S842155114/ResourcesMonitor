@@ -26,6 +26,7 @@ url = "2"
 
 [target.'cfg(windows)'.dependencies]
 nvml-wrapper = { version = "0.13", optional = true }
+raw-window-handle = "0.6"
 tray-icon = "0.29"
 windows = { version = "0.101", features = [
     "Win32_Foundation",

@@ -14,6 +14,9 @@ use crate::web::{Shared, SharedState, WebServer};
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2, ViewportCommand, WindowLevel};
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -72,6 +75,17 @@ pub struct ResourcesApp {
     #[cfg(windows)]
     tray: Option<tray_icon::TrayIcon>,
     window_visible: bool,
+    /// UI-observed minimized/occluded state (egui viewport info); combined
+    /// with `window_visible` into `shared_window_visible` for the
+    /// collector thread, which throttles collection while invisible.
+    window_minimized: bool,
+    window_occluded: bool,
+    shared_window_visible: Arc<AtomicBool>,
+    /// Native window handle captured on the first frame (Windows only), so
+    /// the collector can ask the OS directly — egui runs no UI pass while
+    /// minimized, so UI state alone would miss that transition.
+    #[cfg(windows)]
+    window_hwnd: Arc<AtomicIsize>,
     /// (enabled, combination) waiting to be (re)registered; set on save so
     /// half-typed combinations in the settings field are not applied.
     hotkey_pending: Option<(bool, String)>,
@@ -82,6 +96,18 @@ pub struct ResourcesApp {
 }
 enum CollectorCommand {
     Kill(u32, u64),
+}
+
+/// Window visibility as seen by the collector thread: on Windows the OS
+/// answer for the captured handle wins (it also covers minimize, which
+/// the UI cannot observe while egui runs no pass); otherwise the
+/// UI-tracked flag.
+fn collector_window_visible(shared: &AtomicBool, #[cfg(windows)] hwnd: &AtomicIsize) -> bool {
+    #[cfg(windows)]
+    if let Some(visible) = platform::window_is_visible(hwnd.load(Ordering::Relaxed)) {
+        return visible;
+    }
+    shared.load(Ordering::Relaxed)
 }
 
 impl ResourcesApp {
@@ -122,14 +148,27 @@ impl ResourcesApp {
         let (command_tx, command_rx) = mpsc::channel::<CollectorCommand>();
         let (message_tx, message_rx) = mpsc::channel::<String>();
         let thread_settings = shared_settings.clone();
+        let shared_window_visible = Arc::new(AtomicBool::new(!minimized));
+        let thread_window_visible = shared_window_visible.clone();
+        #[cfg(windows)]
+        let window_hwnd = Arc::new(AtomicIsize::new(0));
+        #[cfg(windows)]
+        let thread_window_hwnd = window_hwnd.clone();
         let plugin_dirs: Vec<PathBuf> = asset_dirs.iter().map(|d| d.join("plugins")).collect();
         std::thread::spawn(move || {
             let mut collector = Collector::new();
             let plugin_refs: Vec<&std::path::Path> =
                 plugin_dirs.iter().map(|p| p.as_path()).collect();
             let mut plugins = PluginEngine::load(&plugin_refs);
-            loop {
+            // Commands received while sleeping between collections; handled
+            // at the top of the next iteration so a queued kill is never
+            // delayed by the (possibly throttled) sleep.
+            let mut pending: Vec<CollectorCommand> = Vec::new();
+            'collect: loop {
                 while let Ok(command) = command_rx.try_recv() {
+                    pending.push(command);
+                }
+                for command in pending.drain(..) {
                     match command {
                         CollectorCommand::Kill(pid, start) => {
                             let result = collector
@@ -158,7 +197,47 @@ impl ResourcesApp {
                 if snapshot_tx.send(snapshot).is_err() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(current.refresh_ms));
+                // Interruptible sleep: re-check visibility/settings in
+                // short chunks so hiding throttles collection promptly,
+                // showing the window collects fresh data immediately
+                // instead of waiting out the hidden interval, and queued
+                // commands are handled without delay.
+                let sleep_started = Instant::now();
+                let mut was_visible = collector_window_visible(
+                    &thread_window_visible,
+                    #[cfg(windows)]
+                    &thread_window_hwnd,
+                );
+                loop {
+                    match command_rx.try_recv() {
+                        Ok(command) => {
+                            pending.push(command);
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => break 'collect,
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                    let visible = collector_window_visible(
+                        &thread_window_visible,
+                        #[cfg(windows)]
+                        &thread_window_hwnd,
+                    );
+                    if visible && !was_visible {
+                        break;
+                    }
+                    was_visible = visible;
+                    let interval = thread_settings
+                        .lock()
+                        .map(|s| s.effective_refresh_ms(visible))
+                        .unwrap_or(current.refresh_ms);
+                    let elapsed = sleep_started.elapsed();
+                    if elapsed >= Duration::from_millis(interval) {
+                        break;
+                    }
+                    std::thread::sleep(
+                        (Duration::from_millis(interval) - elapsed).min(Duration::from_millis(100)),
+                    );
+                }
             }
         });
         let shared_web: Shared = Arc::new(Mutex::new(SharedState::default()));
@@ -202,6 +281,11 @@ impl ResourcesApp {
             #[cfg(windows)]
             tray: None,
             window_visible: !minimized,
+            window_minimized: false,
+            window_occluded: false,
+            shared_window_visible,
+            #[cfg(windows)]
+            window_hwnd,
             hotkey_pending: Some((settings.hotkey_enabled, settings.hotkey.clone())),
             hotkey_applied: None,
             hotkey_rx: None,
@@ -272,6 +356,17 @@ impl ResourcesApp {
         });
     }
     fn poll(&mut self, ctx: &egui::Context) {
+        // Track minimize/occlusion for collection throttling. On Windows
+        // the collector also asks the OS directly, since egui may run no
+        // pass at all while minimized; this covers other platforms.
+        let viewport = ctx.input(|i| i.viewport().clone());
+        if let Some(minimized) = viewport.minimized {
+            self.window_minimized = minimized;
+        }
+        if let Some(occluded) = viewport.occluded {
+            self.window_occluded = occluded;
+        }
+        self.sync_shared_visibility();
         while let Ok(snapshot) = self.snapshot_rx.try_recv() {
             self.history.record(&snapshot);
             let events = self.anomaly.evaluate(
@@ -313,11 +408,21 @@ impl ResourcesApp {
     }
     fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.window_visible = visible;
+        if visible {
+            self.window_minimized = false;
+        }
+        self.sync_shared_visibility();
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
         if visible {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
+    }
+    fn sync_shared_visibility(&self) {
+        self.shared_window_visible.store(
+            self.window_visible && !self.window_minimized && !self.window_occluded,
+            Ordering::Relaxed,
+        );
     }
     fn sync_hotkey(&mut self, _ctx: &egui::Context) {
         let Some(desired) = self.hotkey_pending.clone() else {
@@ -549,6 +654,15 @@ impl eframe::App for ResourcesApp {
         [0.0, 0.0, 0.0, 0.0]
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if self.window_hwnd.load(Ordering::Relaxed) == 0 {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = _frame.window_handle()
+                && let RawWindowHandle::Win32(win32) = handle.as_raw()
+            {
+                self.window_hwnd.store(win32.hwnd.get(), Ordering::Relaxed);
+            }
+        }
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.apply_window(&ctx);
@@ -1586,6 +1700,14 @@ impl ResourcesApp {
                     .text(self.i18n.t("refresh")),
             )
             .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut self.settings.hidden_refresh_ms, 1000..=60_000)
+                    .logarithmic(true)
+                    .text(self.i18n.t("hidden_refresh")),
+            )
+            .changed();
+        ui.label(RichText::new(self.i18n.t("hidden_refresh_hint")).color(self.theme.muted_color()));
         changed |= ui
             .add(
                 egui::Slider::new(&mut self.settings.opacity, 0.25..=1.0)

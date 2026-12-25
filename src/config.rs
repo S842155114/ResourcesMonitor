@@ -109,6 +109,9 @@ pub struct Settings {
     pub theme: String,
     pub mode: DisplayMode,
     pub refresh_ms: u64,
+    /// Collection interval while the window is hidden/minimized. Never
+    /// faster than `refresh_ms` (see `effective_refresh_ms`).
+    pub hidden_refresh_ms: u64,
     pub animation_speed: f32,
     pub opacity: f32,
     pub ui_scale: f32,
@@ -159,6 +162,7 @@ impl Default for Settings {
             theme: "Midnight Glass".into(),
             mode: DisplayMode::Panel,
             refresh_ms: 1000,
+            hidden_refresh_ms: 5000,
             animation_speed: 0.35,
             opacity: 0.92,
             ui_scale: 1.0,
@@ -276,6 +280,7 @@ impl Settings {
     }
     pub fn normalize(&mut self) {
         self.refresh_ms = self.refresh_ms.clamp(200, 5000);
+        self.hidden_refresh_ms = self.hidden_refresh_ms.clamp(1000, 60_000);
         self.opacity = self.opacity.clamp(0.25, 1.0);
         self.ui_scale = self.ui_scale.clamp(0.6, 2.0);
         self.panel_width = self.panel_width.clamp(200.0, 1200.0);
@@ -297,6 +302,19 @@ impl Settings {
         }
         if self.web_bind.trim().is_empty() {
             self.web_bind = "127.0.0.1".into();
+        }
+    }
+    /// Interval between collections for the current window state.
+    ///
+    /// Hidden/minimized windows collect at `hidden_refresh_ms` (never
+    /// faster than the visible rate) to cut background CPU/process scans.
+    /// The web monitor is exempt: someone may be watching remotely while
+    /// the local window sits in the tray.
+    pub fn effective_refresh_ms(&self, window_visible: bool) -> u64 {
+        if window_visible || self.web_enabled {
+            self.refresh_ms
+        } else {
+            self.refresh_ms.max(self.hidden_refresh_ms)
         }
     }
     pub fn ensure_web_token(&mut self) -> String {
@@ -366,6 +384,33 @@ mod tests {
         assert_eq!(s.refresh_ms, 200);
         assert!(s.metrics.len() >= 20);
         assert!(s.ensure_web_token().len() >= 16);
+    }
+    #[test]
+    fn hidden_refresh_throttles_only_when_hidden() {
+        let mut s = Settings {
+            refresh_ms: 1000,
+            hidden_refresh_ms: 5000,
+            ..Default::default()
+        };
+        s.normalize();
+        assert_eq!(s.effective_refresh_ms(true), 1000);
+        assert_eq!(s.effective_refresh_ms(false), 5000);
+        // Hidden rate never beats the visible rate.
+        s.refresh_ms = 5000;
+        s.hidden_refresh_ms = 1000;
+        assert_eq!(s.effective_refresh_ms(false), 5000);
+        // Web monitor viewers keep the visible rate.
+        s.web_enabled = true;
+        s.refresh_ms = 1000;
+        s.hidden_refresh_ms = 5000;
+        assert_eq!(s.effective_refresh_ms(false), 1000);
+        // Out-of-range values clamp.
+        s.hidden_refresh_ms = 1;
+        s.normalize();
+        assert_eq!(s.hidden_refresh_ms, 1000);
+        s.hidden_refresh_ms = u64::MAX;
+        s.normalize();
+        assert_eq!(s.hidden_refresh_ms, 60_000);
     }
     #[test]
     fn save_strips_secrets() {
