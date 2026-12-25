@@ -35,7 +35,7 @@ ResourcesMonitor 是一个用 Rust 编写的 Windows 桌面资源监控工具：
 | 硬件传感器（CPU/GPU 温度、风扇转速、电压） | **部分可用 / 可能缺失** | 多数主板传感器需要厂商驱动或内核级访问；无驱动时只显示能从公开接口拿到的子集，缺失项显示为「不可用」而非 0。 |
 | 游戏 FPS / 帧时间 | **需外部 PresentMon** | 本项目不打包 PresentMon；检测配置路径、exe 同目录、`tools/PresentMon.exe` 或 PATH，解析其 CSV。无 PresentMon、权限不足（管理员或 Performance Log Users）或被拦截时显示不可用。 |
 | 任务栏内嵌显示 | **降级为置顶任务栏条** | Windows 11 不提供受支持的任务栏嵌入 API；本项目不使用未公开 Shell 子窗口结构，而是把无边框置顶条贴到任务栏上方/覆盖位置，并保留托盘菜单。 |
-| 磁盘活动率 / SMART / 电池电气量 | **部分不可用** | 当前磁盘活动率未接 PDH PhysicalDisk，SMART/NVMe IOCTL 与 Battery IOCTL/WMI 健康度未实现；磁盘温度仅来自 Components/传感器桥，Windows 电池仅 `GetSystemPowerStatus` 基础字段。 |
+| 磁盘活动率 / SMART / 电池电气量 | **活动率已接 PDH，其余部分不可用** | 磁盘活动率来自 Windows PDH `\PhysicalDisk(*)\% Idle Time`（100 − 空闲率），按实例名中的驱动器字母匹配卷，同一物理磁盘的多个分区共享同一数值；首个采样仅作基线，PDH 失败或非 Windows 时显示不可用。SMART/NVMe IOCTL 与 Battery IOCTL/WMI 健康度未实现；磁盘温度仅来自 Components/传感器桥，Windows 电池仅 `GetSystemPowerStatus` 基础字段。 |
 
 如果某个指标在你的机器上显示「不可用」，那是刻意为之：宁可缺失，也不显示编造的数字。
 

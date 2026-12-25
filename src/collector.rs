@@ -1,6 +1,6 @@
 use crate::config::Settings;
 use crate::model::*;
-use crate::platform::{self, PresentMon};
+use crate::platform::{self, DiskActivitySampler, PresentMon};
 use std::collections::HashMap;
 use std::time::Instant;
 use sysinfo::{Components, Disks, Gpus, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -12,6 +12,7 @@ pub struct Collector {
     components: Option<Components>,
     gpus: Option<Gpus>,
     presentmon: PresentMon,
+    disk_activity: DiskActivitySampler,
     last: Instant,
     prev_disk: HashMap<String, (u64, u64)>,
     prev_network: HashMap<String, (u64, u64)>,
@@ -44,6 +45,7 @@ impl Collector {
             components: Components::new_with_refreshed_list().ok(),
             gpus: Gpus::new_with_refreshed_list().ok(),
             presentmon: PresentMon::default(),
+            disk_activity: DiskActivitySampler::default(),
             last: Instant::now(),
             prev_disk: HashMap::new(),
             prev_network: HashMap::new(),
@@ -137,6 +139,7 @@ impl Collector {
             processes.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
             snap.processes = processes;
         }
+        let disk_activity = self.disk_activity.poll();
         if let Some(disks) = &mut self.disks {
             disks.refresh(true);
             for disk in disks.iter() {
@@ -153,6 +156,7 @@ impl Collector {
                 );
                 let read = usage.total_read_bytes.saturating_sub(prev.0) as f64 / elapsed;
                 let write = usage.total_written_bytes.saturating_sub(prev.1) as f64 / elapsed;
+                let activity = platform::match_disk_activity(&id, &disk_activity);
                 snap.disks.push(DiskInfo {
                     id: id.clone(),
                     name: disk.name().to_string_lossy().into_owned(),
@@ -163,7 +167,10 @@ impl Collector {
                     available_bytes: disk.available_space(),
                     read_bytes_per_sec: read,
                     write_bytes_per_sec: write,
-                    activity_percent: None,
+                    activity_percent: activity.map(|v| v.1),
+                    activity_source: activity
+                        .map(|v| format!("PDH PhysicalDisk({}) % Idle Time", v.0))
+                        .unwrap_or_default(),
                     temperature_c: None,
                     removable: disk.is_removable(),
                 });
@@ -446,6 +453,20 @@ fn add_derived_sensors(snap: &mut Snapshot) {
             gpu.fan_rpm.map(|v| v as f64),
             "RPM",
             &gpu.source,
+        );
+    }
+    if let Some(disk) = snap.disks.first() {
+        add(
+            "disk.activity",
+            "Disk Activity",
+            "disk",
+            disk.activity_percent.map(|v| v as f64),
+            "%",
+            if disk.activity_source.is_empty() {
+                "PDH PhysicalDisk (unavailable)"
+            } else {
+                &disk.activity_source
+            },
         );
     }
     add(

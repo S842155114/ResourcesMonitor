@@ -35,7 +35,7 @@ Status legend:
 | Swap / page file usage | ✅ | sysinfo swap totals. |
 | Disk capacity per volume | ✅ | sysinfo disks/volumes. |
 | Disk read/write throughput | ✅ | sysinfo cumulative counters differenced over actual elapsed time. |
-| Disk activity % / queue length | ❌ current release | Field exists in the model but collection is `None`; PDH PhysicalDisk activity is not wired yet. Shown unavailable, never estimated. |
+| Disk activity % | 🟡 | Windows PDH `\PhysicalDisk(*)\% Idle Time` (activity = 100 − idle), matched to volumes by drive letter in the instance name (e.g. `0 C:`); partitions on one physical disk share its value. First sample is a baseline; PDH failure or non-Windows shows unavailable, never estimated. Queue length is not collected. |
 | Network up/down throughput | ✅ | sysinfo interface counters differenced over elapsed time; preferred adapter setting. |
 | Cumulative traffic (session / today) | ✅ | Integrated from counters; resets are detected, not shown as spikes. "Today" requires the app (or its counter history) to have been running — gaps are labelled, not back-filled. |
 | GPU utilisation | 🟡 | sysinfo GPU basics (DXGI/PDH on Windows) plus NVML/sensor-bridge enhancement where available. |

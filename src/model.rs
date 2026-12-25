@@ -116,6 +116,7 @@ pub struct DiskInfo {
     pub read_bytes_per_sec: f64,
     pub write_bytes_per_sec: f64,
     pub activity_percent: Option<f32>,
+    pub activity_source: String,
     pub temperature_c: Option<f32>,
     pub removable: bool,
 }
