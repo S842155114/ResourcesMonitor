@@ -80,7 +80,7 @@ system, it stays off.
 | Substitute: tray icon + menu | ✅ | Windows tray menu switches modes, opens dashboard/settings/tools, cleans memory with confirmation, hides or quits. |
 | Substitute: taskbar strip + panel | ✅ | Borderless always-on-top strip positioned above/over the taskbar, plus vertical/horizontal/dashboard modes, opacity/scale/click-through/edge auto-hide. Not a Shell child window. |
 | Start with Windows | ✅ | Opt-in; the only registry write the app performs, removable in settings. |
-| Global hotkey to show/hide panel | ❌ current release | Not implemented; use tray/menu/double-click mode switching. |
+| Global hotkey to show/hide panel | ✅ | `RegisterHotKey`, default `Ctrl+Alt+M`, configurable/disableable in Settings; conflicts reported in the status line, tray remains the fallback. |
 | Desktop widget mode (behind icons) | ❌ | No supported API; not emulated via shell hacks. |
 
 ## Process management

@@ -2,6 +2,7 @@ use crate::anomaly::AnomalyEngine;
 use crate::collector::Collector;
 use crate::config::{DisplayMode, Settings, app_dirs};
 use crate::history::HistoryStore;
+use crate::hotkey::{self, HotkeyEvent};
 use crate::i18n::{I18n, LANGUAGES};
 use crate::model::Snapshot;
 use crate::platform;
@@ -70,6 +71,14 @@ pub struct ResourcesApp {
     shutdown_minutes: u64,
     #[cfg(windows)]
     tray: Option<tray_icon::TrayIcon>,
+    window_visible: bool,
+    /// (enabled, combination) waiting to be (re)registered; set on save so
+    /// half-typed combinations in the settings field are not applied.
+    hotkey_pending: Option<(bool, String)>,
+    hotkey_applied: Option<(bool, String)>,
+    hotkey_rx: Option<mpsc::Receiver<HotkeyEvent>>,
+    #[cfg(windows)]
+    hotkey_handle: Option<hotkey::HotkeyHandle>,
 }
 enum CollectorCommand {
     Kill(u32, u64),
@@ -192,6 +201,12 @@ impl ResourcesApp {
             shutdown_minutes: 30,
             #[cfg(windows)]
             tray: None,
+            window_visible: !minimized,
+            hotkey_pending: Some((settings.hotkey_enabled, settings.hotkey.clone())),
+            hotkey_applied: None,
+            hotkey_rx: None,
+            #[cfg(windows)]
+            hotkey_handle: None,
         };
         if settings.web_enabled {
             app.start_web();
@@ -210,6 +225,7 @@ impl ResourcesApp {
     }
     fn save_settings(&mut self) {
         self.settings.normalize();
+        self.hotkey_pending = Some((self.settings.hotkey_enabled, self.settings.hotkey.clone()));
         if let Ok(mut shared) = self.shared_settings.lock() {
             *shared = self.settings.clone();
         }
@@ -291,7 +307,78 @@ impl ResourcesApp {
         }
         #[cfg(windows)]
         self.poll_tray(ctx);
+        self.sync_hotkey(ctx);
+        self.poll_hotkey(ctx);
         ctx.request_repaint_after(Duration::from_millis(200));
+    }
+    fn set_visible(&mut self, ctx: &egui::Context, visible: bool) {
+        self.window_visible = visible;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
+        if visible {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+    }
+    fn sync_hotkey(&mut self, _ctx: &egui::Context) {
+        let Some(desired) = self.hotkey_pending.clone() else {
+            return;
+        };
+        if self.hotkey_applied.as_ref() == Some(&desired) {
+            self.hotkey_pending = None;
+            return;
+        }
+        self.hotkey_pending = None;
+        self.hotkey_applied = Some(desired.clone());
+        #[cfg(windows)]
+        {
+            if let Some(handle) = self.hotkey_handle.take() {
+                handle.stop();
+            }
+            self.hotkey_rx = None;
+        }
+        if !desired.0 {
+            return;
+        }
+        match hotkey::parse_hotkey(&desired.1) {
+            Ok(parsed) => {
+                #[cfg(windows)]
+                {
+                    let (tx, rx) = mpsc::channel();
+                    let wake_ctx = _ctx.clone();
+                    let wake: std::sync::Arc<dyn Fn() + Send + Sync> =
+                        std::sync::Arc::new(move || wake_ctx.request_repaint());
+                    self.hotkey_handle = Some(hotkey::spawn(parsed, tx, wake));
+                    self.hotkey_rx = Some(rx);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = parsed;
+                }
+            }
+            Err(e) => {
+                self.status = format!("{}: {e}", self.i18n.t("hotkey_invalid"));
+            }
+        }
+    }
+    fn poll_hotkey(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.hotkey_rx {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                HotkeyEvent::Pressed => {
+                    let visible = !self.window_visible;
+                    self.set_visible(ctx, visible);
+                }
+                HotkeyEvent::Registered(label) => {
+                    self.status = format!("{}: {label}", self.i18n.t("hotkey_active"));
+                }
+                HotkeyEvent::Failed(message) => self.status = message,
+            }
+        }
     }
     #[cfg(windows)]
     fn poll_tray(&mut self, ctx: &egui::Context) {
@@ -308,33 +395,32 @@ impl ResourcesApp {
                     ..
                 }
             ) {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                self.set_visible(ctx, true);
             }
         }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             match event.id().0.as_str() {
                 "show" => {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    self.set_visible(ctx, true);
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 "dashboard" => {
                     self.settings.mode = DisplayMode::Dashboard;
                     self.page = Page::Dashboard;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    self.set_visible(ctx, true);
                 }
                 "panel" => {
                     self.settings.mode = DisplayMode::Panel;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    self.set_visible(ctx, true);
                 }
                 "taskbar" => {
                     self.settings.mode = DisplayMode::Taskbar;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    self.set_visible(ctx, true);
                 }
                 "settings" => {
                     self.settings.mode = DisplayMode::Dashboard;
                     self.page = Page::Settings;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    self.set_visible(ctx, true);
                 }
                 "clean" => self.confirm = Some(ConfirmAction::CleanMemory),
                 "exit" => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -603,7 +689,7 @@ impl ResourcesApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("✕").clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    self.set_visible(ctx, false);
                 }
                 if ui.small_button("⚙").clicked() {
                     self.settings.mode = DisplayMode::Dashboard;
@@ -656,7 +742,7 @@ impl ResourcesApp {
             ui.close();
         }
         if ui.button(self.i18n.t("hide")).clicked() {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.set_visible(ctx, false);
         }
         if ui.button(self.i18n.t("exit")).clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1446,7 +1532,7 @@ impl ResourcesApp {
                 let _ = open::that("https://github.com/S842155114/ResourcesMonitor");
             }
             if ui.button(self.i18n.t("hide_tray")).clicked() {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                self.set_visible(ctx, false);
             }
         });
         ui.label(format!(
@@ -1615,6 +1701,23 @@ impl ResourcesApp {
                 Err(e) => self.status = e,
             }
         }
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut self.settings.hotkey_enabled,
+                    self.i18n.t("hotkey_toggle"),
+                )
+                .changed();
+            let response = ui.add_enabled(
+                self.settings.hotkey_enabled,
+                egui::TextEdit::singleline(&mut self.settings.hotkey).desired_width(140.0),
+            );
+            // Apply on focus loss (or Enter), not per keystroke.
+            if response.lost_focus() {
+                changed = true;
+            }
+            ui.label(RichText::new(self.i18n.t("hotkey_hint")).color(self.theme.muted_color()));
+        });
         ui.separator();
         ui.heading(self.i18n.t("web_server"));
         changed |= ui

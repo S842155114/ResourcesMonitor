@@ -160,6 +160,13 @@ fn builtin(language: &str) -> BTreeMap<String, String> {
             ("cancel_shutdown", "取消关机"),
             ("open_github", "打开 GitHub"),
             ("hide_tray", "隐藏到托盘"),
+            ("hotkey_toggle", "全局快捷键显示/隐藏"),
+            (
+                "hotkey_hint",
+                "如 Ctrl+Alt+M，失焦后生效；被其他程序占用时会在状态栏提示",
+            ),
+            ("hotkey_active", "全局快捷键已启用"),
+            ("hotkey_invalid", "全局快捷键无效"),
             ("about_line", "MIT 许可 · 默认普通用户权限"),
             ("panel_width", "面板宽度"),
             ("animation", "动画平滑"),
@@ -492,6 +499,13 @@ fn builtin(language: &str) -> BTreeMap<String, String> {
             ("cancel_shutdown", "Cancel shutdown"),
             ("open_github", "Open GitHub"),
             ("hide_tray", "Hide to tray"),
+            ("hotkey_toggle", "Global hotkey show/hide"),
+            (
+                "hotkey_hint",
+                "e.g. Ctrl+Alt+M; applies on focus loss, conflicts are reported in the status line",
+            ),
+            ("hotkey_active", "Global hotkey active"),
+            ("hotkey_invalid", "Invalid global hotkey"),
             (
                 "about_line",
                 "MIT License · ordinary-user permissions by default",

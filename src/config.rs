@@ -118,6 +118,8 @@ pub struct Settings {
     pub auto_hide_edge: bool,
     pub clamp_to_screen: bool,
     pub hide_tray_icon: bool,
+    pub hotkey_enabled: bool,
+    pub hotkey: String,
     pub auto_start: bool,
     pub auto_check_update: bool,
     pub window_position: Option<[f32; 2]>,
@@ -166,6 +168,8 @@ impl Default for Settings {
             auto_hide_edge: false,
             clamp_to_screen: true,
             hide_tray_icon: false,
+            hotkey_enabled: true,
+            hotkey: "Ctrl+Alt+M".into(),
             auto_start: false,
             auto_check_update: true,
             window_position: None,
@@ -284,6 +288,9 @@ impl Settings {
             }
         }
         self.metrics.sort_by_key(|m| m.sort_order);
+        if self.hotkey.trim().is_empty() {
+            self.hotkey = "Ctrl+Alt+M".into();
+        }
         if self.web_port == 0 {
             self.web_port = 8765;
         }
