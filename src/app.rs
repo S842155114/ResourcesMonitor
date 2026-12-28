@@ -1061,7 +1061,11 @@ impl ResourcesApp {
             let title = ui.add(
                 egui::Label::new(
                     RichText::new("ResourcesMonitor")
-                        .size(self.theme.title_size)
+                        .size(if compact {
+                            self.theme.title_size.min(13.0)
+                        } else {
+                            self.theme.title_size
+                        })
                         .color(self.theme.text_color()),
                 )
                 .sense(egui::Sense::click_and_drag()),
@@ -1092,14 +1096,14 @@ impl ResourcesApp {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✕").clicked() {
+                if ui.small_button("×").clicked() {
                     self.set_visible(ctx, false);
                 }
-                if ui.small_button("⚙").clicked() {
+                if ui.small_button(self.i18n.t("settings")).clicked() {
                     self.settings.mode = DisplayMode::Dashboard;
                     self.page = Page::Settings;
                 }
-                if ui.small_button("▦").clicked() {
+                if !compact && ui.small_button(self.i18n.t("dashboard")).clicked() {
                     self.settings.mode = DisplayMode::Dashboard;
                     self.page = Page::Dashboard;
                 }
@@ -1190,8 +1194,16 @@ impl ResourcesApp {
                         .color(self.theme.muted_color()),
                 );
                 ui.add_space(4.0);
+                // Collapse unavailable metrics into one muted line instead of
+                // a full-height row each; they carry no information beyond
+                // "not present on this machine".
+                let mut unavailable: Vec<String> = Vec::new();
                 for metric in items {
                     let (value, fraction, color) = self.metric_display(&metric.key);
+                    if value == "—" {
+                        unavailable.push(self.metric_label(metric));
+                        continue;
+                    }
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(self.metric_label(metric))
@@ -1222,6 +1234,14 @@ impl ResourcesApp {
                     };
                     metric_bar(ui, fraction, bar_color, self.theme.bar_bg());
                     ui.add_space(6.0);
+                }
+                if !unavailable.is_empty() {
+                    ui.label(
+                        RichText::new(format!("{} —", unavailable.join(" · ")))
+                            .size(11.0)
+                            .color(self.theme.muted_color()),
+                    );
+                    ui.add_space(2.0);
                 }
             }
             self.plugin_metrics_ui(ui);
@@ -2243,7 +2263,7 @@ impl ResourcesApp {
                 self.settings.accent_color = color_to_hex(accent);
                 changed = true;
             }
-            if !self.settings.accent_color.is_empty() && ui.small_button("✕").clicked() {
+            if !self.settings.accent_color.is_empty() && ui.small_button("×").clicked() {
                 self.settings.accent_color.clear();
                 changed = true;
             }

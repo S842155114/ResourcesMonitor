@@ -437,6 +437,7 @@ fn fetch(step: &PluginStep, url: &str, vars: &BTreeMap<String, String>) -> Resul
     // internally would let a public plugin URL 302 straight into
     // localhost / the LAN, defeating the SSRF guard below.
     let mut builder = ureq::Agent::config_builder()
+        .tls_config(crate::util::tls_config())
         .timeout_global(Some(Duration::from_secs(10)))
         .max_redirects(0);
     if !step.proxy.trim().is_empty() {

@@ -11,6 +11,7 @@ pub struct SpeedResult {
 }
 pub fn run() -> SpeedResult {
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(crate::util::tls_config())
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
         .into();

@@ -1980,6 +1980,7 @@ fn update_message(current_version: &str, tag: &str, url: &str) -> Result<String,
 }
 pub fn check_update(current_version: &str) -> Result<String, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(crate::util::tls_config())
         .timeout_global(Some(Duration::from_secs(8)))
         .build()
         .into();

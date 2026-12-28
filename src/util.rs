@@ -1,3 +1,15 @@
+/// TLS configuration for every outbound HTTPS request.
+///
+/// ureq defaults to the Rustls provider, but this crate only enables the
+/// native-tls feature (smaller binary, OS certificate store). Without
+/// explicitly selecting NativeTls, every HTTPS call panics at runtime
+/// with "provider is Rustls but feature is not enabled".
+pub fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .build()
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut value = bytes as f64;
