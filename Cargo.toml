@@ -16,6 +16,7 @@ nvml = ["dep:nvml-wrapper"]
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 directories = "6"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11"] }
+getrandom = "0.4"
 open = "5"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
@@ -29,7 +30,10 @@ nvml-wrapper = { version = "0.13", optional = true }
 raw-window-handle = "0.6"
 tray-icon = "0.29"
 windows = { version = "0.101", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_Security",
     "Win32_System_Performance",
     "Win32_System_Power",

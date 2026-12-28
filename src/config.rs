@@ -107,6 +107,8 @@ pub struct Settings {
     pub schema_version: u32,
     pub language: String,
     pub theme: String,
+    /// Optional accent override (hex); empty keeps the theme accent.
+    pub accent_color: String,
     pub mode: DisplayMode,
     pub refresh_ms: u64,
     /// Collection interval while the window is hidden/minimized. Never
@@ -159,7 +161,8 @@ impl Default for Settings {
         Self {
             schema_version: 1,
             language: "zh".into(),
-            theme: "Midnight Glass".into(),
+            theme: "Minimal System".into(),
+            accent_color: String::new(),
             mode: DisplayMode::Panel,
             refresh_ms: 1000,
             hidden_refresh_ms: 5000,
@@ -234,6 +237,7 @@ pub fn default_metrics() -> Vec<MetricConfig> {
         MetricConfig::new("gpu.power", "GPU Power", "GP", "W", 24),
         MetricConfig::new("gpu.fan", "GPU Fan", "GFAN", "RPM", 25),
         MetricConfig::new("mem.load", "Memory", "MEM", "%", 30),
+        MetricConfig::new("mem.committed", "Committed Memory", "CMT", "", 31),
         MetricConfig::new("disk.read", "Disk Read", "R", "/s", 40),
         MetricConfig::new("disk.write", "Disk Write", "W", "/s", 41),
         MetricConfig::new("disk.temp", "Disk Temperature", "DT", "°C", 42),
@@ -243,17 +247,37 @@ pub fn default_metrics() -> Vec<MetricConfig> {
         MetricConfig::new("net.up", "Upload", "↑", "/s", 51),
         MetricConfig::new("battery.percent", "Battery", "BAT", "%", 60),
         MetricConfig::new("battery.power", "Battery Power", "BPWR", "W", 61),
+        MetricConfig::new("battery.health", "Battery Health", "BHLT", "%", 62),
+        MetricConfig::new("battery.cycles", "Battery Cycles", "BCYC", "", 63),
+        MetricConfig::new("battery.voltage", "Battery Voltage", "BVLT", "V", 64),
+        MetricConfig::new("battery.current", "Battery Current", "BAMP", "A", 65),
         MetricConfig::new("fps", "FPS", "FPS", "", 70),
         MetricConfig::new("mobo.temp", "Motherboard", "MB", "°C", 80),
         MetricConfig::new("case.fan", "Case Fan", "CASE", "RPM", 81),
+        MetricConfig::new("sys.processes", "Processes", "PROC", "", 90),
+        MetricConfig::new("sys.threads", "Threads", "THR", "", 91),
+        MetricConfig::new("sys.handles", "Handles", "HND", "", 92),
     ]
 }
 impl Settings {
     pub fn load(path: &Path) -> Self {
-        let mut settings = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
-            .unwrap_or_default();
+        // A missing file is a first run; an existing but unparseable
+        // one is preserved aside before falling back to defaults, so
+        // the save-on-startup cannot destroy the user's settings.
+        let mut settings = match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(settings) => settings,
+                Err(_) => {
+                    crate::util::preserve_corrupt_file(path);
+                    Self::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => {
+                crate::util::preserve_corrupt_file(path);
+                Self::default()
+            }
+        };
         settings.normalize();
         settings
     }
@@ -303,6 +327,54 @@ impl Settings {
         if self.web_bind.trim().is_empty() {
             self.web_bind = "127.0.0.1".into();
         }
+        // Hand-edited or corrupt maxima must not poison the bar scale:
+        // NaN would make every later comparison false and freeze the
+        // recorded value forever.
+        self.recorded_max_cpu_power_w =
+            sane_maximum(self.recorded_max_cpu_power_w, 125.0, MAX_CPU_POWER_W);
+        self.recorded_max_gpu_power_w =
+            sane_maximum(self.recorded_max_gpu_power_w, 250.0, MAX_GPU_POWER_W);
+        self.recorded_max_fps = sane_maximum(self.recorded_max_fps, 144.0, MAX_FPS);
+    }
+    /// Fold one sample's CPU/GPU power and FPS into the recorded
+    /// maxima that scale their bars. Returns true when a maximum grew.
+    ///
+    /// These fields were only ever read, never recorded, so the bars
+    /// saturated permanently on hardware above the defaults (a 450 W
+    /// GPU against 250, any 240 Hz display against 144). Implausible
+    /// readings are ignored rather than recorded: one sensor glitch
+    /// must not flatten the bar for the life of the settings file.
+    /// Persistence rides the existing periodic/on-exit settings saves.
+    pub fn record_observed_maxima(
+        &mut self,
+        cpu_power_w: Option<f32>,
+        gpu_power_w: Option<f32>,
+        fps: Option<f32>,
+    ) -> bool {
+        let mut changed = false;
+        for (recorded, observed, cap) in [
+            (
+                &mut self.recorded_max_cpu_power_w,
+                cpu_power_w,
+                MAX_CPU_POWER_W,
+            ),
+            (
+                &mut self.recorded_max_gpu_power_w,
+                gpu_power_w,
+                MAX_GPU_POWER_W,
+            ),
+            (&mut self.recorded_max_fps, fps, MAX_FPS),
+        ] {
+            if let Some(value) = observed
+                && value.is_finite()
+                && value > *recorded
+                && value <= cap
+            {
+                *recorded = value;
+                changed = true;
+            }
+        }
+        changed
     }
     /// Interval between collections for the current window state.
     ///
@@ -317,27 +389,44 @@ impl Settings {
             self.refresh_ms.max(self.hidden_refresh_ms)
         }
     }
-    pub fn ensure_web_token(&mut self) -> String {
+    /// Return the session web token, generating one if none is set.
+    ///
+    /// Generated tokens are 256 bits from the operating system's
+    /// CSPRNG. The previous scheme hashed the PID, start time and port
+    /// with FNV, so anyone who could guess roughly when the app
+    /// started (and reach the bind address) could reconstruct the
+    /// token offline. If the OS random source fails this returns an
+    /// error and the caller must not start the server — falling back
+    /// to a predictable token would be worse than no web monitor.
+    pub fn ensure_web_token(&mut self) -> Result<String, String> {
         if self.web_token.len() < 16 {
-            let seed = format!(
-                "{}-{}-{}",
-                std::process::id(),
-                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
-                self.web_port
-            );
-            let mut hash = 0xcbf29ce484222325u64;
-            for b in seed.bytes() {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x100000001b3);
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes)
+                .map_err(|e| format!("operating system random source unavailable: {e}"))?;
+            let mut token = String::with_capacity(3 + bytes.len() * 2);
+            token.push_str("rm-");
+            for byte in bytes {
+                token.push_str(&format!("{byte:02x}"));
             }
-            self.web_token = format!(
-                "rm-{hash:016x}-{:016x}",
-                hash.rotate_left(23) ^ 0x9e3779b97f4a7c15
-            );
+            self.web_token = token;
         }
-        self.web_token.clone()
+        Ok(self.web_token.clone())
     }
 }
+/// Plausibility caps for recorded maxima; readings above these are
+/// sensor glitches, not hardware.
+const MAX_CPU_POWER_W: f32 = 1000.0;
+const MAX_GPU_POWER_W: f32 = 2000.0;
+const MAX_FPS: f32 = 1000.0;
+
+fn sane_maximum(value: f32, default: f32, cap: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.min(cap)
+    } else {
+        default
+    }
+}
+
 pub fn is_sensitive_input_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     [
@@ -383,7 +472,44 @@ mod tests {
         s.normalize();
         assert_eq!(s.refresh_ms, 200);
         assert!(s.metrics.len() >= 20);
-        assert!(s.ensure_web_token().len() >= 16);
+        assert!(s.ensure_web_token().unwrap().len() >= 16);
+    }
+    #[test]
+    fn web_token_is_os_random_and_stable_within_session() {
+        let mut a = Settings::default();
+        let token_a = a.ensure_web_token().unwrap();
+        // "rm-" + 32 random bytes as hex.
+        assert_eq!(token_a.len(), 3 + 64);
+        assert!(token_a.starts_with("rm-"));
+        assert!(
+            token_a[3..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        // Repeated calls keep the same session token…
+        assert_eq!(a.ensure_web_token().unwrap(), token_a);
+        // …while a fresh session gets an unrelated one (not derived
+        // from PID/start time/port, which two same-process settings
+        // would share).
+        let mut b = Settings::default();
+        assert_ne!(b.ensure_web_token().unwrap(), token_a);
+        // A user-supplied token of sufficient length is kept as-is;
+        // a too-short one is replaced, never padded predictably.
+        let mut c = Settings {
+            web_token: "user-supplied-token-0123456789".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            c.ensure_web_token().unwrap(),
+            "user-supplied-token-0123456789"
+        );
+        let mut d = Settings {
+            web_token: "short".into(),
+            ..Default::default()
+        };
+        let replaced = d.ensure_web_token().unwrap();
+        assert_eq!(replaced.len(), 3 + 64);
+        assert!(!replaced.contains("short"));
     }
     #[test]
     fn hidden_refresh_throttles_only_when_hidden() {
@@ -413,6 +539,31 @@ mod tests {
         assert_eq!(s.hidden_refresh_ms, 60_000);
     }
     #[test]
+    fn corrupt_settings_are_preserved_not_overwritten() {
+        let dir =
+            std::env::temp_dir().join(format!("rm-corrupt-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // Missing file: plain defaults, nothing preserved.
+        let _ = Settings::load(&path);
+        assert!(!dir.join("settings.json.corrupt").exists());
+        // Corrupt file: defaults load, original bytes survive the
+        // save-on-startup that follows.
+        std::fs::write(&path, "{\"refresh_ms\": \"fast\",}").unwrap();
+        let settings = Settings::load(&path);
+        assert_eq!(settings.refresh_ms, Settings::default().refresh_ms);
+        settings.save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.json.corrupt")).unwrap(),
+            "{\"refresh_ms\": \"fast\",}"
+        );
+        // The re-saved file is valid and loads back without preserving.
+        let _ = Settings::load(&path);
+        assert!(!dir.join("settings.json.corrupt-1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn save_strips_secrets() {
         let mut s = Settings {
             web_token: "do-not-persist-this-token".into(),
@@ -436,5 +587,41 @@ mod tests {
         assert!(text.contains("octocat"));
         assert!(!text.contains("do-not-persist"));
         assert_eq!(s.web_token, "do-not-persist-this-token");
+    }
+    #[test]
+    fn recorded_maxima_grow_to_observed_hardware() {
+        let mut s = Settings::default();
+        // Below the defaults nothing changes.
+        assert!(!s.record_observed_maxima(Some(65.0), Some(180.0), Some(60.0)));
+        assert_eq!(s.recorded_max_gpu_power_w, 250.0);
+        // A 450 W GPU and a 240 Hz display raise their scales…
+        assert!(s.record_observed_maxima(Some(253.0), Some(450.0), Some(240.0)));
+        assert_eq!(s.recorded_max_cpu_power_w, 253.0);
+        assert_eq!(s.recorded_max_gpu_power_w, 450.0);
+        assert_eq!(s.recorded_max_fps, 240.0);
+        // …and never shrink back on quieter samples or missing data.
+        assert!(!s.record_observed_maxima(Some(40.0), None, None));
+        assert_eq!(s.recorded_max_cpu_power_w, 253.0);
+    }
+    #[test]
+    fn recorded_maxima_ignore_glitches_and_normalize_repairs() {
+        let mut s = Settings::default();
+        // Sensor glitches, NaN and negative readings are not recorded.
+        assert!(!s.record_observed_maxima(Some(99_999.0), Some(f32::NAN), Some(-30.0)));
+        assert_eq!(s.recorded_max_cpu_power_w, 125.0);
+        assert_eq!(s.recorded_max_gpu_power_w, 250.0);
+        assert_eq!(s.recorded_max_fps, 144.0);
+        // A hand-edited settings file cannot freeze the scale with
+        // NaN/zero or inflate it past the plausibility cap.
+        s.recorded_max_cpu_power_w = f32::NAN;
+        s.recorded_max_gpu_power_w = 0.0;
+        s.recorded_max_fps = 50_000.0;
+        s.normalize();
+        assert_eq!(s.recorded_max_cpu_power_w, 125.0);
+        assert_eq!(s.recorded_max_gpu_power_w, 250.0);
+        assert_eq!(s.recorded_max_fps, MAX_FPS);
+        // After repair, recording works again.
+        assert!(s.record_observed_maxima(Some(200.0), None, None));
+        assert_eq!(s.recorded_max_cpu_power_w, 200.0);
     }
 }

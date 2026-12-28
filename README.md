@@ -11,13 +11,13 @@ ResourcesMonitor 是一个用 Rust 编写的 Windows 桌面资源监控工具：
 
 ## 功能概览
 
-- **核心指标**：CPU 总占用与每核占用、频率；内存与交换空间；磁盘容量与读写速率；
+- **核心指标**：CPU 总占用与每核占用、频率；内存、交换空间与已提交内存（提交量/提交上限，Windows `GetPerformanceInfo`、Linux `/proc/meminfo`）；系统进程/线程/句柄总数（Windows `GetPerformanceInfo`，Linux 线程数取 `/proc/loadavg`、文件句柄取 `/proc/sys/fs/file-nr` 并标注来源差异，未上报时显示不可用）；磁盘容量与读写速率；
   网络上下行速率与累计流量；GPU 占用与显存（取决于驱动与接口可用性）。
-- **进程归因**：按 CPU / 内存 / 磁盘排序、按名称/PID 搜索进程，查看 PID、运行时间与 exe 路径（悬停）；结束进程需二次确认，并以 PID + 启动时间校验身份。
+- **进程归因**：按 CPU / 内存 / 磁盘排序、按名称/PID 搜索进程，查看 PID、运行时间与 exe 路径（悬停）；右键可复制 PID/路径/命令行（命令行仅本地界面可见，不进网页 API 与导出）、打开文件位置、设置优先级（Idle–High，当前等级高亮，实时等级只显示不提供设置）与 CPU 亲和性（逐核勾选或全部核心，最后一个核心不可取消）；结束进程/进程树需二次确认（进程树会注明子进程数，子进程先于根进程结束，父 PID 被复用留下的孤儿进程不误杀），结束、改优先级与改亲和性都以 PID + 启动时间校验身份。
 - **四种界面**：竖屏面板、横条、贴任务栏上方/覆盖位置的任务栏条、完整仪表盘；支持置顶、拖动、透明度、缩放、点击穿透、靠边自动隐藏、位置记忆、三色阈值与平滑动画。任务栏条不是 Shell 子窗口内嵌。
 - **历史与事件**：7 天历史采样、趋势图、回放滑杆、CSV 导出、流量日统计；异常检测、持续阈值/突增规则、冷却、事件时间线与根因提示。
 - **低占用**：窗口隐藏到托盘或最小化时自动降频采集（默认 5 秒，可在设置中调整），重新显示时立即采集刷新；开启网页监控时保持正常频率供远程查看。
-- **主题**：JSON 声明式主题，内置 4 套原创主题（`assets/themes/`），可热切换。
+- **外观**：极简扁平设计——中性底色、单一强调色、细分割线与大留白。内置 Minimal System（跟随系统深浅色，默认）/ Minimal Light / Minimal Dark，强调色可在设置中自选。
 - **多语言**：JSON 语言包，内置简体中文、繁體中文、English、日本語、한국어、Deutsch、
   Français、Español、Русский（`assets/lang/`）。
 - **声明式插件**：用 JSON 描述「请求什么、如何提取字段、如何展示」，宿主执行，
@@ -36,7 +36,7 @@ ResourcesMonitor 是一个用 Rust 编写的 Windows 桌面资源监控工具：
 | 硬件传感器（CPU/GPU 温度、风扇转速、电压） | **部分可用 / 可能缺失** | 多数主板传感器需要厂商驱动或内核级访问；无驱动时只显示能从公开接口拿到的子集，缺失项显示为「不可用」而非 0。 |
 | 游戏 FPS / 帧时间 | **需外部 PresentMon** | 本项目不打包 PresentMon；检测配置路径、exe 同目录、`tools/PresentMon.exe` 或 PATH，解析其 CSV。无 PresentMon、权限不足（管理员或 Performance Log Users）或被拦截时显示不可用。 |
 | 任务栏内嵌显示 | **降级为置顶任务栏条** | Windows 11 不提供受支持的任务栏嵌入 API；本项目不使用未公开 Shell 子窗口结构，而是把无边框置顶条贴到任务栏上方/覆盖位置，并保留托盘菜单。 |
-| 磁盘活动率 / SMART / 电池电气量 | **活动率已接 PDH，其余部分不可用** | 磁盘活动率来自 Windows PDH `\PhysicalDisk(*)\% Idle Time`（100 − 空闲率），按实例名中的驱动器字母匹配卷，同一物理磁盘的多个分区共享同一数值；首个采样仅作基线，PDH 失败或非 Windows 时显示不可用。SMART/NVMe IOCTL 与 Battery IOCTL/WMI 健康度未实现；磁盘温度仅来自 Components/传感器桥。Windows 电池在 `GetSystemPowerStatus` 基础字段之外，经 `CallNtPowerInformation(SystemBatteryState)` 提供带符号充放电功耗（正=充电、负=放电，未知哨兵值显示不可用）；电压/电流仍不可用。 |
+| 磁盘活动率 / SMART / 电池电气量 | **活动率已接 PDH，其余部分不可用** | 磁盘活动率来自 Windows PDH `\PhysicalDisk(*)\% Idle Time`（100 − 空闲率），按实例名中的驱动器字母匹配卷，同一物理磁盘的多个分区共享同一数值；首个采样仅作基线，PDH 失败或非 Windows 时显示不可用。SMART/NVMe IOCTL 未实现；磁盘温度仅来自 Components/传感器桥。Windows 电池在 `GetSystemPowerStatus` 基础字段之外，经 `CallNtPowerInformation(SystemBatteryState)` 提供带符号充放电功耗（正=充电、负=放电，未知哨兵值显示不可用），并经电池设备 `IOCTL_BATTERY_QUERY_INFORMATION` 提供健康度（满充容量/设计容量）、设计/满充容量与循环次数（5 分钟缓存；相对容量只给健康度不标 mWh，未上报的 0/未知哨兵显示不可用，驱动不支持时整体降级）；电压经 `IOCTL_BATTERY_QUERY_STATUS` 的 `BATTERY_STATUS.Voltage`（mV，未知哨兵/0 显示不可用，设备路径缓存、失败自动重新枚举），电流由带符号 Rate（mW）÷ 电压派生（相对容量驱动的 Rate 单位为 units/hour，此时电流/功耗不派生、只显示电压）。 |
 
 如果某个指标在你的机器上显示「不可用」，那是刻意为之：宁可缺失，也不显示编造的数字。
 
@@ -45,7 +45,7 @@ ResourcesMonitor 是一个用 Rust 编写的 Windows 桌面资源监控工具：
 ### 下载运行
 
 从 Releases 下载 `ResourcesMonitor-<version>-windows-x64.zip`，可用同名 `.sha256` 校验，解压后运行可执行文件即可。
-配置与历史写在用户配置/数据目录；不写注册表（开机自启选项除外，且可随时关闭）。插件 `password`/`secret` 输入与网页 token 仅保存在当前会话内存，不写入 `settings.json`。
+配置与历史写在用户配置/数据目录；不写注册表（开机自启选项除外，且可随时关闭）。插件 `password`/`secret` 输入与网页 token 仅保存在当前会话内存，不写入 `settings.json`。若 `settings.json`/`history.json` 损坏无法解析，原文件会先改名为同目录下的 `.corrupt` 后缀保留（不覆盖之前保留的副本），再以默认配置启动，不会被后续保存销毁。
 
 ### 从源码构建
 
@@ -70,8 +70,9 @@ cargo clippy --all-targets -- -D warnings
 
 ## 配置
 
-- **主题**：把主题 JSON 放进 `assets/themes/`（或用户配置目录的 `themes/`），
-  在设置中选择。格式见任意内置主题；字段缺失时回退到默认值，不会崩溃。
+- **主题**：设置中可选 Minimal System / Light / Dark 并自选强调色。旧版主题 JSON
+  仍可放进 `assets/themes/`（或用户配置目录的 `themes/`）加载，但会被映射到简约
+  风格：只保留名称、深浅色与强调色，其余采用中性配色。
 - **语言**：`assets/lang/<locale>.json`，键缺失时回退到英文，再缺失时显示键名本身，
   方便发现漏译。
 - **插件**：把声明式插件 JSON 放进 `assets/plugins/`，重启或在设置中刷新后生效。

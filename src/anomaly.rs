@@ -26,10 +26,15 @@ impl Default for RuleState {
         }
     }
 }
+/// Minimum gap between two "sudden increase" events for the same metric.
+/// Without it a download ramping up over several samples fires one event
+/// per sample and flushes the bounded event log.
+const JUMP_COOLDOWN_MS: i64 = 60_000;
 #[derive(Default)]
 pub struct AnomalyEngine {
     states: HashMap<String, RuleState>,
     previous: HashMap<String, f64>,
+    last_jump_ms: HashMap<String, i64>,
     pub events: Vec<Event>,
 }
 impl AnomalyEngine {
@@ -43,6 +48,14 @@ impl AnomalyEngine {
         let mut fired = Vec::new();
         for rule in rules.iter().filter(|r| r.enabled) {
             let Some(value) = snapshot.metric_value(&rule.metric) else {
+                // Unavailable is not "still matching": reset the sustained
+                // timer so the gap cannot count toward duration_secs when
+                // the metric comes back, and clear active so a later match
+                // can fire again. last_fired_ms stays for the cooldown.
+                if let Some(state) = self.states.get_mut(&rule.id) {
+                    state.since_ms = None;
+                    state.active = false;
+                }
                 continue;
             };
             let matched = match rule.operator.as_str() {
@@ -108,16 +121,30 @@ impl AnomalyEngine {
             "disk.read",
             "disk.write",
         ] {
-            if let Some(value) = snapshot.metric_value(metric)
-                && let Some(prev) = self.previous.insert(metric.into(), value)
-            {
+            let Some(value) = snapshot.metric_value(metric) else {
+                // Drop the baseline while unavailable; comparing the first
+                // value after a gap against a stale one reports a jump that
+                // may have happened any time during the gap.
+                self.previous.remove(metric);
+                continue;
+            };
+            if let Some(prev) = self.previous.insert(metric.into(), value) {
                 let jump = value - prev;
                 let threshold = if metric.contains("load") {
                     45.0
                 } else {
                     50.0 * 1024.0 * 1024.0
                 };
-                if jump >= threshold {
+                let cooled = snapshot.timestamp_unix_ms
+                    - self
+                        .last_jump_ms
+                        .get(metric)
+                        .copied()
+                        .unwrap_or(i64::MIN / 2)
+                    >= JUMP_COOLDOWN_MS;
+                if jump >= threshold && cooled {
+                    self.last_jump_ms
+                        .insert(metric.into(), snapshot.timestamp_unix_ms);
                     fired.push(Event {
                         timestamp_unix_ms: snapshot.timestamp_unix_ms,
                         severity: "info".into(),
@@ -183,5 +210,83 @@ mod tests {
         );
         s.timestamp_unix_ms = 2000;
         assert_eq!(e.evaluate(&s, &[rule], 85.0, false).len(), 1);
+    }
+    #[test]
+    fn unavailable_metric_resets_sustained_timer() {
+        let mut e = AnomalyEngine::default();
+        let mut s = Snapshot::default();
+        let rule = AlertRule {
+            id: "temp".into(),
+            metric: "cpu.temp".into(),
+            threshold: 90.0,
+            duration_secs: 10,
+            cooldown_secs: 0,
+            ..Default::default()
+        };
+        s.cpu.temperature_c = Some(95.0);
+        s.timestamp_unix_ms = 0;
+        assert!(
+            e.evaluate(&s, std::slice::from_ref(&rule), 85.0, false)
+                .is_empty()
+        );
+        // Sensor drops out, then returns still hot long after duration_secs:
+        // the unavailable gap must not count as sustained matching.
+        s.cpu.temperature_c = None;
+        s.timestamp_unix_ms = 5_000;
+        assert!(
+            e.evaluate(&s, std::slice::from_ref(&rule), 85.0, false)
+                .is_empty()
+        );
+        s.cpu.temperature_c = Some(95.0);
+        s.timestamp_unix_ms = 60_000;
+        assert!(
+            e.evaluate(&s, std::slice::from_ref(&rule), 85.0, false)
+                .is_empty()
+        );
+        s.timestamp_unix_ms = 71_000;
+        assert_eq!(e.evaluate(&s, &[rule], 85.0, false).len(), 1);
+    }
+    #[test]
+    fn sudden_increase_has_cooldown() {
+        let mut e = AnomalyEngine::default();
+        let mut s = Snapshot::default();
+        let jumps = |e: &mut AnomalyEngine, s: &mut Snapshot, t: i64, cpu: f32| {
+            s.timestamp_unix_ms = t;
+            s.cpu.usage_percent = cpu;
+            e.evaluate(s, &[], 85.0, false)
+                .iter()
+                .filter(|ev| ev.title == "Sudden increase")
+                .count()
+        };
+        assert_eq!(jumps(&mut e, &mut s, 0, 0.0), 0);
+        assert_eq!(jumps(&mut e, &mut s, 1_000, 50.0), 1);
+        assert_eq!(jumps(&mut e, &mut s, 2_000, 0.0), 0);
+        // Second jump inside the cooldown is suppressed, not logged again.
+        assert_eq!(jumps(&mut e, &mut s, 3_000, 50.0), 0);
+        assert_eq!(jumps(&mut e, &mut s, 62_000, 0.0), 0);
+        assert_eq!(jumps(&mut e, &mut s, 63_000, 50.0), 1);
+    }
+    #[test]
+    fn sudden_increase_ignores_stale_baseline_after_gap() {
+        use crate::model::NetworkInfo;
+        let mut e = AnomalyEngine::default();
+        let mut s = Snapshot::default();
+        s.networks.push(NetworkInfo {
+            download_bytes_per_sec: 0.0,
+            ..Default::default()
+        });
+        s.timestamp_unix_ms = 0;
+        assert!(e.evaluate(&s, &[], 85.0, false).is_empty());
+        // Adapter disappears, then returns already fast: no baseline, so no
+        // jump is reported against the pre-gap value.
+        s.networks.clear();
+        s.timestamp_unix_ms = 1_000;
+        assert!(e.evaluate(&s, &[], 85.0, false).is_empty());
+        s.networks.push(NetworkInfo {
+            download_bytes_per_sec: 100.0 * 1024.0 * 1024.0,
+            ..Default::default()
+        });
+        s.timestamp_unix_ms = 2_000;
+        assert!(e.evaluate(&s, &[], 85.0, false).is_empty());
     }
 }

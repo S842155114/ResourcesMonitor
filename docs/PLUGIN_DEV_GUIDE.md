@@ -128,7 +128,11 @@ Exactly one execution block. Supported types are `http`, `api_json`, `api_text`,
   Empty optional inputs remove the whole header if the header value becomes
   empty after substitution (so an unset token sends no `Authorization`).
 - Only the declared URL template is ever contacted. Redirects are followed up
-  to a small limit; the final host is shown in the tile tooltip.
+  to a small limit; the final host is shown in the tile tooltip. A redirect to
+  a different origin (scheme, host or port) does not carry the plugin's custom
+  headers — credentials such as `Authorization` or `X-Api-Key` are dropped,
+  only `Accept`/`Accept-Language` survive — so an endpoint cannot bounce your
+  token to a third party.
 - `timeoutSeconds`: host-capped (max 30 s). `responseType`: `json` or `text`.
 - Response size is capped by the host; oversized or non-JSON responses make the
   tile show "unavailable" with the reason, not a crash.

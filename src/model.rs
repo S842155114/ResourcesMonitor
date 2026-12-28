@@ -77,6 +77,13 @@ pub struct MemoryInfo {
     pub free_bytes: u64,
     pub swap_total_bytes: u64,
     pub swap_used_bytes: u64,
+    /// Committed virtual memory (Windows commit charge / Linux
+    /// `Committed_AS`); `None` when the platform does not report it.
+    #[serde(default)]
+    pub committed_bytes: Option<u64>,
+    /// Commit limit the committed charge is measured against.
+    #[serde(default)]
+    pub commit_limit_bytes: Option<u64>,
 }
 impl MemoryInfo {
     pub fn usage_percent(&self) -> f32 {
@@ -84,6 +91,16 @@ impl MemoryInfo {
             0.0
         } else {
             self.used_bytes as f32 * 100.0 / self.total_bytes as f32
+        }
+    }
+    /// Committed charge as a percentage of the commit limit; `None`
+    /// unless both are known and the limit is non-zero.
+    pub fn commit_percent(&self) -> Option<f32> {
+        match (self.committed_bytes, self.commit_limit_bytes) {
+            (Some(committed), Some(limit)) if limit > 0 => {
+                Some(committed as f32 * 100.0 / limit as f32)
+            }
+            _ => None,
         }
     }
 }
@@ -158,6 +175,15 @@ pub struct BatteryInfo {
     pub power_w: Option<f32>,
     pub voltage_v: Option<f32>,
     pub current_a: Option<f32>,
+    /// Full-charged capacity as a percentage of designed capacity.
+    #[serde(default)]
+    pub health_percent: Option<f32>,
+    #[serde(default)]
+    pub designed_capacity_mwh: Option<u32>,
+    #[serde(default)]
+    pub full_charged_capacity_mwh: Option<u32>,
+    #[serde(default)]
+    pub cycle_count: Option<u32>,
     pub source: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -171,12 +197,52 @@ pub struct FpsInfo {
     pub source: String,
     pub message: String,
 }
+/// Windows process priority class. `Realtime` can be reported as the
+/// current class (set by another tool) but is never offered as a target:
+/// a realtime process can starve the whole system, so raising a process
+/// that far stays a deliberate act in Task Manager, not a misclick here.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessPriority {
+    Idle,
+    BelowNormal,
+    Normal,
+    AboveNormal,
+    High,
+    Realtime,
+}
+impl ProcessPriority {
+    /// Classes the UI offers to set, lowest first.
+    pub const SETTABLE: [Self; 5] = [
+        Self::Idle,
+        Self::BelowNormal,
+        Self::Normal,
+        Self::AboveNormal,
+        Self::High,
+    ];
+    pub fn i18n_key(&self) -> &'static str {
+        match self {
+            Self::Idle => "priority_idle",
+            Self::BelowNormal => "priority_below_normal",
+            Self::Normal => "priority_normal",
+            Self::AboveNormal => "priority_above_normal",
+            Self::High => "priority_high",
+            Self::Realtime => "priority_realtime",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub start_time: u64,
     pub name: String,
     pub exe: Option<String>,
+    /// Full command line for the local UI only (copy action). Arguments can
+    /// carry secrets, so this is never serialized: it stays out of the web
+    /// API, history and exports. `None` when the OS does not expose it.
+    #[serde(skip)]
+    pub command_line: Option<String>,
     pub parent_pid: Option<u32>,
     pub cpu_percent: f32,
     pub memory_bytes: u64,
@@ -199,6 +265,17 @@ pub struct Snapshot {
     pub os_name: String,
     pub uptime_secs: u64,
     pub local_ip: Option<String>,
+    /// System-wide process/thread/handle totals; `None` when the
+    /// platform does not report them, never estimated from the
+    /// (possibly partial) process list alone on Windows.
+    #[serde(default)]
+    pub process_count: Option<u32>,
+    #[serde(default)]
+    pub thread_count: Option<u32>,
+    #[serde(default)]
+    pub handle_count: Option<u32>,
+    #[serde(default)]
+    pub system_counts_source: String,
     pub cpu: CpuInfo,
     pub memory: MemoryInfo,
     pub gpus: Vec<GpuInfo>,
@@ -221,6 +298,10 @@ impl Default for Snapshot {
             os_name: "unknown".into(),
             uptime_secs: 0,
             local_ip: None,
+            process_count: None,
+            thread_count: None,
+            handle_count: None,
+            system_counts_source: String::new(),
             cpu: CpuInfo::default(),
             memory: MemoryInfo::default(),
             gpus: vec![],
@@ -242,17 +323,21 @@ impl Default for Snapshot {
     }
 }
 impl Snapshot {
+    /// The collector orders each device list with the user's preferred
+    /// device first (then largest disk / busiest adapter), so the
+    /// primary device is simply the head of the list. Picking by size
+    /// or throughput here instead would silently override the
+    /// preferred-disk / preferred-network settings — and, for
+    /// networks, make the headline rate hop between adapters whenever
+    /// a background interface briefly outruns the preferred one.
     pub fn primary_gpu(&self) -> Option<&GpuInfo> {
         self.gpus.first()
     }
     pub fn primary_disk(&self) -> Option<&DiskInfo> {
-        self.disks.iter().max_by_key(|d| d.total_bytes)
+        self.disks.first()
     }
     pub fn primary_network(&self) -> Option<&NetworkInfo> {
-        self.networks.iter().max_by(|a, b| {
-            (a.download_bytes_per_sec + a.upload_bytes_per_sec)
-                .total_cmp(&(b.download_bytes_per_sec + b.upload_bytes_per_sec))
-        })
+        self.networks.first()
     }
     pub fn metric_value(&self, key: &str) -> Option<f64> {
         let gpu = self.primary_gpu();
@@ -276,6 +361,10 @@ impl Snapshot {
             }),
             "mem.load" => Some(self.memory.usage_percent() as f64),
             "mem.used" => Some(self.memory.used_bytes as f64),
+            "mem.committed" => self.memory.committed_bytes.map(|v| v as f64),
+            "sys.processes" => self.process_count.map(|v| v as f64),
+            "sys.threads" => self.thread_count.map(|v| v as f64),
+            "sys.handles" => self.handle_count.map(|v| v as f64),
             "disk.read" => disk.map(|d| d.read_bytes_per_sec),
             "disk.write" => disk.map(|d| d.write_bytes_per_sec),
             "disk.temp" => disk.and_then(|d| d.temperature_c).map(|v| v as f64),
@@ -285,7 +374,16 @@ impl Snapshot {
             "net.up" => net.map(|n| n.upload_bytes_per_sec),
             "battery.percent" => self.battery.percent.map(|v| v as f64),
             "battery.power" => self.battery.power_w.map(|v| v as f64),
-            "fps" => self.fps.fps.map(|v| v as f64),
+            "battery.health" => self.battery.health_percent.map(|v| v as f64),
+            "battery.cycles" => self.battery.cycle_count.map(|v| v as f64),
+            "battery.voltage" => self.battery.voltage_v.map(|v| v as f64),
+            "battery.current" => self.battery.current_a.map(|v| v as f64),
+            "fps" => self
+                .fps
+                .available
+                .then_some(self.fps.fps)
+                .flatten()
+                .map(|v| v as f64),
             "mobo.temp" => self.motherboard_temperature_c.map(|v| v as f64),
             "case.fan" => self.case_fan_rpm.map(|v| v as f64),
             _ => self.plugin_metrics.get(key).and_then(|v| v.parse().ok()),
@@ -333,8 +431,69 @@ impl From<&Snapshot> for HistoryPoint {
                 .primary_network()
                 .map(|n| n.upload_bytes_per_sec)
                 .unwrap_or(0.0),
-            fps: s.fps.fps,
+            fps: s.fps.available.then_some(s.fps.fps).flatten(),
             battery_percent: s.battery.percent,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn command_line_is_never_serialized() {
+        let p = ProcessInfo {
+            pid: 42,
+            command_line: Some("app.exe --token secret".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("command_line"), "{json}");
+        assert!(!json.contains("secret"), "{json}");
+        // Snapshots persisted before this field existed still deserialize.
+        let back: ProcessInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.command_line, None);
+    }
+
+    #[test]
+    fn unavailable_fps_is_not_a_metric_or_history_value() {
+        // A leftover FPS value with available=false (capture stopped)
+        // must not leak into alerts/metrics or the recorded history.
+        let mut snap = Snapshot::default();
+        snap.fps.fps = Some(144.0);
+        snap.fps.available = false;
+        assert_eq!(snap.metric_value("fps"), None);
+        assert_eq!(HistoryPoint::from(&snap).fps, None);
+        snap.fps.available = true;
+        assert_eq!(snap.metric_value("fps"), Some(144.0));
+        assert_eq!(HistoryPoint::from(&snap).fps, Some(144.0));
+    }
+
+    #[test]
+    fn commit_percent_needs_both_values() {
+        let mut memory = MemoryInfo {
+            committed_bytes: Some(30),
+            commit_limit_bytes: Some(40),
+            ..Default::default()
+        };
+        assert_eq!(memory.commit_percent(), Some(75.0));
+        memory.commit_limit_bytes = Some(0);
+        assert_eq!(memory.commit_percent(), None);
+        memory.commit_limit_bytes = None;
+        assert_eq!(memory.commit_percent(), None);
+    }
+
+    #[test]
+    fn system_count_metrics_are_exposed() {
+        let snap = Snapshot {
+            process_count: Some(210),
+            thread_count: Some(3200),
+            handle_count: Some(98_000),
+            ..Default::default()
+        };
+        assert_eq!(snap.metric_value("sys.processes"), Some(210.0));
+        assert_eq!(snap.metric_value("sys.threads"), Some(3200.0));
+        assert_eq!(snap.metric_value("sys.handles"), Some(98_000.0));
+        assert_eq!(Snapshot::default().metric_value("sys.handles"), None);
     }
 }

@@ -24,10 +24,30 @@ pub struct HistoryStore {
 impl HistoryStore {
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("history.json");
-        let state = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        // Same rule as settings: an unparseable history file is moved
+        // aside, not silently replaced by the next periodic save.
+        let mut state = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(state) => state,
+                Err(_) => {
+                    crate::util::preserve_corrupt_file(&path);
+                    PersistedState::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PersistedState::default(),
+            Err(_) => {
+                crate::util::preserve_corrupt_file(&path);
+                PersistedState::default()
+            }
+        };
+        // Counter baselines from a previous run must not carry over:
+        // the first sample after startup would otherwise attribute
+        // every byte transferred while the app was closed (possibly
+        // days of other programs' traffic) to "today" and to this
+        // session. Gaps are not back-filled — the first sample only
+        // re-baselines, exactly like the first sample of a fresh
+        // install. The persisted field stays for file compatibility.
+        state.last_network_totals.clear();
         Self {
             state,
             path,
@@ -66,6 +86,16 @@ impl HistoryStore {
                 ),
             );
         }
+        // Drop baselines for adapters that are gone. If one later
+        // reappears (VPN reconnect, USB NIC replugged), its counters
+        // may have kept counting — or reset — in the meantime;
+        // differencing against the stale baseline would dump that
+        // whole gap into today/session (or hide it behind a reset).
+        // Reappearing adapters re-baseline on their first sample,
+        // same as at startup.
+        self.state
+            .last_network_totals
+            .retain(|name, _| snapshot.networks.iter().any(|n| &n.name == name));
         if self.last_saved.elapsed() > std::time::Duration::from_secs(30) {
             let _ = self.save();
         }
@@ -127,6 +157,63 @@ fn opt(v: Option<f32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_history_is_preserved_not_overwritten() {
+        let dir =
+            std::env::temp_dir().join(format!("rm-corrupt-history-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("history.json"), "[{\"timestamp").unwrap();
+        let mut h = HistoryStore::load(&dir);
+        assert!(h.state.history.is_empty());
+        h.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("history.json.corrupt")).unwrap(),
+            "[{\"timestamp"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn traffic_before_startup_is_not_back_filled() {
+        use crate::model::NetworkInfo;
+        let dir = std::env::temp_dir().join(format!("rm-traffic-gap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Previous run left a baseline of 1_000/500 bytes; while the
+        // app was closed the adapter moved megabytes for other
+        // programs. None of that may land in today/session.
+        std::fs::write(
+            dir.join("history.json"),
+            r#"{"history":[],"traffic":{},"last_network_totals":{"eth0":[1000,500]}}"#,
+        )
+        .unwrap();
+        let snapshot = |down: u64, up: u64| Snapshot {
+            networks: vec![NetworkInfo {
+                name: "eth0".into(),
+                received_total_bytes: down,
+                transmitted_total_bytes: up,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut h = HistoryStore::load(&dir);
+        h.record(&snapshot(5_000_000, 2_000_000));
+        assert_eq!(h.session(), (0, 0));
+        assert_eq!(h.today().download_bytes, 0);
+        assert_eq!(h.today().upload_bytes, 0);
+        // Deltas observed while running still count.
+        h.record(&snapshot(5_001_000, 2_000_500));
+        assert_eq!(h.session(), (1_000, 500));
+        assert_eq!(h.today().download_bytes, 1_000);
+        // An adapter that disappears and reappears re-baselines
+        // instead of dumping the gap into today/session.
+        h.record(&Snapshot::default());
+        h.record(&snapshot(9_000_000, 4_000_000));
+        assert_eq!(h.session(), (1_000, 500));
+        h.record(&snapshot(9_002_000, 4_001_000));
+        assert_eq!(h.session(), (3_000, 1_500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn csv_header() {
         let dir = std::env::temp_dir().join("rm-history-test");

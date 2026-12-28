@@ -2672,6 +2672,7 @@ dependencies = [
  "chrono",
  "directories",
  "eframe",
+ "getrandom",
  "nvml-wrapper",
  "open",
  "raw-window-handle",

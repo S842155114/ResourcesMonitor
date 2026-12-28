@@ -1,10 +1,10 @@
 use crate::anomaly::AnomalyEngine;
-use crate::collector::Collector;
+use crate::collector::{Collector, process_tree_order};
 use crate::config::{DisplayMode, Settings, app_dirs};
 use crate::history::HistoryStore;
 use crate::hotkey::{self, HotkeyEvent};
 use crate::i18n::{I18n, LANGUAGES};
-use crate::model::Snapshot;
+use crate::model::{ProcessPriority, Snapshot};
 use crate::platform;
 use crate::plugins::PluginEngine;
 use crate::speedtest::{self, SpeedResult};
@@ -12,13 +12,50 @@ use crate::theme::{Theme, color_to_hex, parse_color};
 use crate::util::{format_bytes, format_duration, format_rate, opt_f32};
 use crate::web::{Shared, SharedState, WebServer};
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2, ViewportCommand, WindowLevel};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+
+/// Bounded hand-off from the collector thread to the UI.
+///
+/// This used to be an unbounded channel. While the window is
+/// minimized or hidden in the tray, egui may run no pass at all, so
+/// nothing drained it: a full snapshot (process list included) piled
+/// up every collection interval for as long as the app sat hidden —
+/// unbounded memory growth in exactly the state a monitor spends
+/// most of its life in — and restoring the window then burst
+/// processed the whole backlog (history record + anomaly evaluation
+/// per stale sample) in one frame. Keeping only the newest few
+/// samples bounds memory and the restore burst; brief UI stalls
+/// still record every sample, and a long hidden period leaves a
+/// history gap instead of an ever-growing queue. Traffic totals are
+/// cumulative counters, so a dropped sample's bytes are still
+/// counted by the next recorded one.
+const SNAPSHOT_QUEUE_CAPACITY: usize = 16;
+
+#[derive(Default)]
+struct SnapshotQueue {
+    inner: Mutex<VecDeque<Snapshot>>,
+}
+
+impl SnapshotQueue {
+    fn push(&self, snapshot: Snapshot) {
+        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while queue.len() >= SNAPSHOT_QUEUE_CAPACITY {
+            queue.pop_front();
+        }
+        queue.push_back(snapshot);
+    }
+
+    fn drain(&self) -> Vec<Snapshot> {
+        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        queue.drain(..).collect()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -34,6 +71,7 @@ enum Page {
 #[derive(Clone)]
 enum ConfirmAction {
     KillProcess(u32, u64, String),
+    KillProcessTree(u32, u64, String, usize),
     RestartExplorer,
     CleanTemp,
     Shutdown(u64),
@@ -49,7 +87,7 @@ pub struct ResourcesApp {
     theme: Theme,
     i18n: I18n,
     snapshot: Snapshot,
-    snapshot_rx: mpsc::Receiver<Snapshot>,
+    snapshot_queue: Arc<SnapshotQueue>,
     command_tx: mpsc::Sender<CollectorCommand>,
     message_rx: mpsc::Receiver<String>,
     shared_settings: Arc<Mutex<Settings>>,
@@ -59,6 +97,16 @@ pub struct ResourcesApp {
     status: String,
     process_search: String,
     process_sort: String,
+    /// (pid, start_time, current class) for the process whose context menu
+    /// is open; queried once per menu opening, cleared after a change so
+    /// the next opening re-reads the OS value.
+    priority_cache: Option<(u32, u64, Option<ProcessPriority>)>,
+    /// (pid, start_time, (process_mask, system_mask)) for the process
+    /// whose context menu is open; queried once per menu opening and
+    /// updated optimistically on each toggle so the submenu can stay
+    /// open for multi-CPU changes. Cleared by "all cores" so the next
+    /// opening re-reads the OS value.
+    affinity_cache: AffinityCache,
     sensor_search: String,
     confirm: Option<ConfirmAction>,
     prevent_sleep: bool,
@@ -70,6 +118,12 @@ pub struct ResourcesApp {
     smoothed: HashMap<String, f64>,
     collapsed: bool,
     last_window_save: Instant,
+    /// Last window geometry actually sent to the OS. Geometry commands
+    /// are only re-sent when the target changes (mode switch, panel
+    /// metric count, monitor size, …); sending `InnerSize` every frame
+    /// snapped the dashboard back to 1180×760 whenever the user tried
+    /// to resize or maximise it.
+    applied_window: Option<WindowTarget>,
     replay_index: Option<usize>,
     shutdown_minutes: u64,
     #[cfg(windows)]
@@ -94,8 +148,109 @@ pub struct ResourcesApp {
     #[cfg(windows)]
     hotkey_handle: Option<hotkey::HotkeyHandle>,
 }
+/// (pid, start_time, Option<(process_mask, system_mask)>)
+type AffinityCache = Option<(u32, u64, Option<(u64, u64)>)>;
+
 enum CollectorCommand {
     Kill(u32, u64),
+    KillTree(u32, u64),
+    SetPriority(u32, u64, ProcessPriority),
+    SetAffinity(u32, u64, u64),
+}
+
+/// Window geometry wanted for the current display mode. Compared
+/// against the last applied target so geometry commands are sent only
+/// on change (see `applied_window`); exact float equality is fine
+/// because the target is recomputed deterministically from the same
+/// inputs every frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowTarget {
+    mode: DisplayMode,
+    size: Vec2,
+    decorations: bool,
+    /// Only the taskbar strip is positioned by the app; other modes
+    /// keep wherever the user put them.
+    position: Option<egui::Pos2>,
+}
+
+fn window_target(
+    settings: &Settings,
+    collapsed: bool,
+    visible_panel_metrics: usize,
+    row_height: f32,
+    monitor: Vec2,
+) -> WindowTarget {
+    let (size, decorations, position) = match settings.mode {
+        DisplayMode::Panel => {
+            let height = if collapsed {
+                28.0
+            } else {
+                // At least 260 tall, but never taller than the monitor
+                // allows. `clamp(260.0, monitor.y - 40.0)` panicked on
+                // a monitor shorter than 300 points (small display at
+                // a large UI scale), where min > max.
+                (visible_panel_metrics as f32 * row_height + 110.0)
+                    .max(260.0)
+                    .min((monitor.y - 40.0).max(28.0))
+            };
+            (Vec2::new(settings.panel_width, height), false, None)
+        }
+        DisplayMode::Horizontal => (
+            Vec2::new(
+                (monitor.x * 0.72).clamp(620.0, 1400.0),
+                if settings.horizontal_single_line {
+                    64.0
+                } else {
+                    96.0
+                },
+            ),
+            false,
+            None,
+        ),
+        DisplayMode::Taskbar => {
+            let width = (monitor.x * 0.52).clamp(520.0, 1100.0);
+            let height = if settings.taskbar_single_line {
+                42.0
+            } else {
+                58.0
+            };
+            (
+                Vec2::new(width, height),
+                false,
+                Some(egui::pos2(
+                    (monitor.x - width) / 2.0,
+                    monitor.y - height - settings.taskbar_offset.max(0.0),
+                )),
+            )
+        }
+        DisplayMode::Dashboard => (Vec2::new(1180.0, 760.0), true, None),
+    };
+    WindowTarget {
+        mode: settings.mode,
+        size,
+        decorations,
+        position,
+    }
+}
+
+/// Position that keeps `outer` fully inside `bounds` (both in egui
+/// points), or `None` when it already is. A window larger than the
+/// bounds is pinned to the bounds' top-left. Overflow within a point
+/// is ignored so DPI rounding cannot make the clamp fight the OS
+/// frame after frame.
+fn clamped_window_position(outer: egui::Rect, bounds: egui::Rect) -> Option<egui::Pos2> {
+    if !outer.min.x.is_finite() || !outer.min.y.is_finite() {
+        return None;
+    }
+    let max_x = (bounds.max.x - outer.width()).max(bounds.min.x);
+    let max_y = (bounds.max.y - outer.height()).max(bounds.min.y);
+    let x = outer.min.x.clamp(bounds.min.x, max_x);
+    let y = outer.min.y.clamp(bounds.min.y, max_y);
+    if (x - outer.min.x).abs() <= 1.0 && (y - outer.min.y).abs() <= 1.0 {
+        None
+    } else {
+        Some(egui::pos2(x, y))
+    }
 }
 
 /// Window visibility as seen by the collector thread: on Windows the OS
@@ -144,7 +299,8 @@ impl ResourcesApp {
             .unwrap_or_else(|| config_dir.join("lang"));
         let i18n = I18n::load(&settings.language, &lang_dir);
         let shared_settings = Arc::new(Mutex::new(settings.clone()));
-        let (snapshot_tx, snapshot_rx) = mpsc::channel();
+        let snapshot_queue = Arc::new(SnapshotQueue::default());
+        let collector_snapshot_queue = snapshot_queue.clone();
         let (command_tx, command_rx) = mpsc::channel::<CollectorCommand>();
         let (message_tx, message_rx) = mpsc::channel::<String>();
         let thread_settings = shared_settings.clone();
@@ -177,6 +333,34 @@ impl ResourcesApp {
                                 .unwrap_or_else(|e| e);
                             let _ = message_tx.send(result);
                         }
+                        CollectorCommand::KillTree(pid, start) => {
+                            let result = collector
+                                .kill_process_tree(pid, start)
+                                .map(|ended| {
+                                    format!("Ended process tree {pid} ({ended} processes)")
+                                })
+                                .unwrap_or_else(|e| e);
+                            let _ = message_tx.send(result);
+                        }
+                        CollectorCommand::SetPriority(pid, start, priority) => {
+                            let result = collector
+                                .set_process_priority(pid, start, priority)
+                                .map(|_| format!("Set process {pid} priority to {priority:?}"))
+                                .unwrap_or_else(|e| e);
+                            let _ = message_tx.send(result);
+                        }
+                        CollectorCommand::SetAffinity(pid, start, mask) => {
+                            let result = collector
+                                .set_process_affinity(pid, start, mask)
+                                .map(|_| {
+                                    format!(
+                                        "Set process {pid} affinity to CPUs {}",
+                                        platform::format_affinity_cpus(mask)
+                                    )
+                                })
+                                .unwrap_or_else(|e| e);
+                            let _ = message_tx.send(result);
+                        }
                     }
                 }
                 let current = thread_settings
@@ -194,9 +378,11 @@ impl ResourcesApp {
                         snapshot.warnings.push(format!("plugin {id}: {error}"));
                     }
                 }
-                if snapshot_tx.send(snapshot).is_err() {
-                    break;
-                }
+                // Bounded queue: never blocks, drops the oldest
+                // sample when the UI has not polled for a while.
+                // Collector shutdown is still signalled by the
+                // command channel disconnecting during the sleep.
+                collector_snapshot_queue.push(snapshot);
                 // Interruptible sleep: re-check visibility/settings in
                 // short chunks so hiding throttles collection promptly,
                 // showing the window collects fresh data immediately
@@ -255,7 +441,7 @@ impl ResourcesApp {
             theme,
             i18n,
             snapshot: Snapshot::default(),
-            snapshot_rx,
+            snapshot_queue,
             command_tx,
             message_rx,
             shared_settings,
@@ -265,6 +451,8 @@ impl ResourcesApp {
             status: initial_status,
             process_search: String::new(),
             process_sort: "cpu".into(),
+            priority_cache: None,
+            affinity_cache: None,
             sensor_search: String::new(),
             confirm: None,
             prevent_sleep: false,
@@ -276,6 +464,7 @@ impl ResourcesApp {
             smoothed: HashMap::new(),
             collapsed: false,
             last_window_save: Instant::now(),
+            applied_window: None,
             replay_index: None,
             shutdown_minutes: 30,
             #[cfg(windows)]
@@ -331,7 +520,15 @@ impl ResourcesApp {
         self.i18n = I18n::load(&self.settings.language, &lang_dir);
     }
     fn start_web(&mut self) {
-        let token = self.settings.ensure_web_token();
+        // Fail closed: without an OS-generated token the server does
+        // not start at all, rather than serving with a guessable one.
+        let token = match self.settings.ensure_web_token() {
+            Ok(token) => token,
+            Err(e) => {
+                self.status = format!("web server not started: {e}");
+                return;
+            }
+        };
         match WebServer::start(
             &self.settings.web_bind,
             self.settings.web_port,
@@ -341,8 +538,18 @@ impl ResourcesApp {
             Ok(server) => {
                 self.status = format!("web monitor: {}", server.address);
                 self.web = Some(server);
+                // Serve the current snapshot/history immediately
+                // instead of null/empty until the next sample:
+                // poll only syncs while the server is running.
+                self.sync_shared_web();
             }
             Err(e) => self.status = format!("web server failed: {e}"),
+        }
+    }
+    fn sync_shared_web(&self) {
+        if let Ok(mut shared) = self.shared_web.lock() {
+            shared.snapshot = Some(self.snapshot.clone());
+            shared.history = std::sync::Arc::new(self.history.state.history.clone());
         }
     }
     fn check_update(&mut self) {
@@ -367,7 +574,7 @@ impl ResourcesApp {
             self.window_occluded = occluded;
         }
         self.sync_shared_visibility();
-        while let Ok(snapshot) = self.snapshot_rx.try_recv() {
+        for snapshot in self.snapshot_queue.drain() {
             self.history.record(&snapshot);
             let events = self.anomaly.evaluate(
                 &snapshot,
@@ -378,10 +585,22 @@ impl ResourcesApp {
             if let Some(event) = events.last() {
                 self.status = format!("{}: {}", event.title, event.detail);
             }
+            // Keep the power/FPS bar scales honest on hardware above
+            // the defaults; persisted by the periodic settings save.
+            self.settings.record_observed_maxima(
+                snapshot.cpu.power_w,
+                snapshot.primary_gpu().and_then(|g| g.power_w),
+                snapshot.fps.available.then_some(snapshot.fps.fps).flatten(),
+            );
             self.snapshot = snapshot;
-            if let Ok(mut shared) = self.shared_web.lock() {
-                shared.snapshot = Some(self.snapshot.clone());
-                shared.history = self.history.state.history.clone();
+            // Only pay the snapshot/history copy while the web
+            // server is actually running. The history holds up to
+            // 100k points; cloning it (and the snapshot) into the
+            // shared state on every sample burned CPU and memory
+            // bandwidth in the UI thread even with the web monitor
+            // disabled, which is the default.
+            if self.web.is_some() {
+                self.sync_shared_web();
             }
         }
         while let Ok(message) = self.message_rx.try_recv() {
@@ -557,49 +776,97 @@ impl ResourcesApp {
             self.last_window_save = Instant::now();
             let _ = self.settings.save(&self.settings_path);
         }
-        match self.settings.mode {
-            DisplayMode::Panel => {
-                let height = if self.collapsed {
-                    28.0
-                } else {
-                    (self.visible_metrics(false).len() as f32 * self.theme.row_height + 110.0)
-                        .clamp(260.0, monitor.y - 40.0)
-                };
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                    self.settings.panel_width,
-                    height,
-                )));
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+        let visible_panel_metrics = if self.settings.mode == DisplayMode::Panel {
+            self.visible_metrics(false).len()
+        } else {
+            0
+        };
+        let target = window_target(
+            &self.settings,
+            self.collapsed,
+            visible_panel_metrics,
+            self.theme.row_height,
+            monitor,
+        );
+        // Only send geometry when the target actually changed. The
+        // previous code sent InnerSize (and, in taskbar mode,
+        // OuterPosition) on every frame, so the decorated, resizable
+        // dashboard could never be resized or maximised — the next
+        // frame forced it back to 1180×760 — and the taskbar strip
+        // could not be moved. A mode switch, a panel metric-count or
+        // collapse change, a monitor-size change or a taskbar-offset
+        // change still produces a new target and is applied at once.
+        if self.applied_window != Some(target) {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(target.size));
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(target.decorations));
+            if let Some(position) = target.position {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position));
             }
-            DisplayMode::Horizontal => {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                    (monitor.x * 0.72).clamp(620.0, 1400.0),
-                    if self.settings.horizontal_single_line {
-                        64.0
-                    } else {
-                        96.0
-                    },
-                )));
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-            }
-            DisplayMode::Taskbar => {
-                let width = (monitor.x * 0.52).clamp(520.0, 1100.0);
-                let height = if self.settings.taskbar_single_line {
-                    42.0
-                } else {
-                    58.0
-                };
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, height)));
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(
-                    (monitor.x - width) / 2.0,
-                    monitor.y - height - self.settings.taskbar_offset.max(0.0),
-                )));
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-            }
-            DisplayMode::Dashboard => {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1180.0, 760.0)));
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
-            }
+            self.applied_window = Some(target);
+        }
+        self.clamp_window_to_screen(ctx, outer);
+    }
+    /// "Clamp to screen" (default on): keep the window inside the
+    /// virtual screen — the union of all monitors — so a position
+    /// saved on a since-disconnected monitor (or before a resolution
+    /// drop) cannot strand the borderless, taskbar-less panel where
+    /// neither the hotkey nor the tray can reach it. The setting
+    /// previously had a checkbox and no behaviour at all. Maximised
+    /// and fullscreen windows legitimately extend past the bounds,
+    /// a minimised window reports a sentinel position, and a window
+    /// being dragged is the user's to place — all are left alone;
+    /// the clamp applies on release. Taskbar mode is positioned by
+    /// the app itself and is exempt. Without known bounds
+    /// (non-Windows) nothing is guessed.
+    fn clamp_window_to_screen(&mut self, ctx: &egui::Context, outer: Option<egui::Rect>) {
+        if !self.settings.clamp_to_screen
+            || self.settings.mode == DisplayMode::Taskbar
+            || !self.window_visible
+            || self.window_minimized
+        {
+            return;
+        }
+        let Some(outer) = outer else {
+            return;
+        };
+        // Minimised windows report (-32000, -32000) on Windows; never
+        // "rescue" that sentinel into a real position.
+        if outer.min.x < -10_000.0 || outer.min.y < -10_000.0 {
+            return;
+        }
+        let (minimized, maximized, fullscreen, pointer_down) = ctx.input(|i| {
+            let viewport = i.viewport();
+            (
+                viewport.minimized,
+                viewport.maximized,
+                viewport.fullscreen,
+                i.pointer.any_down(),
+            )
+        });
+        if minimized == Some(true)
+            || maximized == Some(true)
+            || fullscreen == Some(true)
+            || pointer_down
+        {
+            return;
+        }
+        let Some((left, top, right, bottom)) = platform::virtual_screen_bounds() else {
+            return;
+        };
+        // Bounds are physical pixels; outer_rect and OuterPosition
+        // are egui points, converted with the same pixels-per-point
+        // eframe used for the rect.
+        let ppp = ctx.pixels_per_point();
+        if !ppp.is_finite() || ppp <= 0.0 {
+            return;
+        }
+        let bounds = egui::Rect::from_min_max(
+            egui::pos2(left as f32 / ppp, top as f32 / ppp),
+            egui::pos2(right as f32 / ppp, bottom as f32 / ppp),
+        );
+        if let Some(position) = clamped_window_position(outer, bounds) {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(position));
+            self.settings.window_position = Some([position.x, position.y]);
         }
     }
     fn metric_label(&self, metric: &crate::config::MetricConfig) -> String {
@@ -664,15 +931,20 @@ impl eframe::App for ResourcesApp {
             }
         }
         let ctx = ui.ctx().clone();
+        self.resolve_theme(&ctx);
         self.poll(&ctx);
         self.apply_window(&ctx);
         self.apply_style(&ctx);
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let frame = egui::Frame::new()
                 .fill(with_opacity(self.theme.bg(), self.settings.opacity))
-                .stroke(Stroke::new(1.0, with_alpha(self.theme.muted_color(), 0.35)))
-                .corner_radius(self.theme.corner_radius)
-                .inner_margin(12.0);
+                .stroke(Stroke::new(1.0, with_alpha(self.theme.muted_color(), 0.18)))
+                .corner_radius(8.0)
+                .inner_margin(match self.settings.mode {
+                    DisplayMode::Dashboard => 20.0,
+                    DisplayMode::Panel => 16.0,
+                    _ => 10.0,
+                });
             frame.show(ui, |ui| match self.settings.mode {
                 DisplayMode::Panel => self.panel_ui(ui, &ctx, false),
                 DisplayMode::Horizontal => self.strip_ui(ui, &ctx, false),
@@ -690,9 +962,26 @@ impl eframe::App for ResourcesApp {
 }
 
 impl ResourcesApp {
+    /// "Minimal System" follows the OS light/dark setting; an optional
+    /// accent override recolours any theme without touching its palette.
+    fn resolve_theme(&mut self, ctx: &egui::Context) {
+        if self.settings.theme == "Minimal System" {
+            let mut theme = if ctx.system_theme() == Some(egui::Theme::Dark) {
+                Theme::minimal_dark()
+            } else {
+                Theme::minimal_light()
+            };
+            theme.name = "Minimal System".into();
+            self.theme = theme;
+        }
+        if self.settings.accent_color.starts_with('#') {
+            self.theme.accent = self.settings.accent_color.clone();
+        }
+    }
     fn apply_style(&self, ctx: &egui::Context) {
         let theme = &self.theme;
         let dark = luminance(theme.bg()) < 0.5;
+        let _ = dark;
         let mut visuals = if dark {
             egui::Visuals::dark()
         } else {
@@ -707,33 +996,35 @@ impl ResourcesApp {
         visuals.override_text_color = Some(theme.text_color());
         visuals.weak_text_color = Some(theme.muted_color());
         visuals.hyperlink_color = theme.accent_color();
-        visuals.selection.bg_fill = with_alpha(theme.accent_color(), 0.35);
+        visuals.selection.bg_fill = with_alpha(theme.accent_color(), 0.18);
         visuals.selection.stroke = Stroke::new(1.0, theme.accent_color());
-        let radius = theme.corner_radius.clamp(4.0, 16.0);
+        let radius = 6.0;
         visuals.window_corner_radius = radius.into();
         visuals.menu_corner_radius = (radius * 0.75).into();
-        visuals.window_stroke = Stroke::new(1.0, with_alpha(theme.muted_color(), 0.35));
+        visuals.window_stroke = Stroke::new(1.0, with_alpha(theme.muted_color(), 0.18));
         visuals.popup_shadow = egui::Shadow {
-            offset: [0, 6],
-            blur: 18,
+            offset: [0, 2],
+            blur: 8,
             spread: 0,
-            color: Color32::from_black_alpha(90),
+            color: Color32::from_black_alpha(36),
         };
-        let idle_fill = blend(panel, theme.text_color(), if dark { 0.06 } else { 0.03 });
-        let hover_fill = blend(panel, theme.accent_color(), 0.18);
-        let active_fill = blend(panel, theme.accent_color(), 0.30);
+        // Flat controls: near-transparent at rest, a whisper of fill on
+        // hover, accent tint only while active.
+        let idle_fill = blend(bg, theme.text_color(), 0.04);
+        let hover_fill = blend(bg, theme.text_color(), 0.08);
+        let active_fill = blend(bg, theme.accent_color(), 0.16);
         for (widget, fill, stroke_alpha) in [
-            (&mut visuals.widgets.noninteractive, panel, 0.25),
-            (&mut visuals.widgets.inactive, idle_fill, 0.30),
-            (&mut visuals.widgets.hovered, hover_fill, 0.55),
-            (&mut visuals.widgets.active, active_fill, 0.8),
-            (&mut visuals.widgets.open, hover_fill, 0.55),
+            (&mut visuals.widgets.noninteractive, bg, 0.0),
+            (&mut visuals.widgets.inactive, idle_fill, 0.0),
+            (&mut visuals.widgets.hovered, hover_fill, 0.12),
+            (&mut visuals.widgets.active, active_fill, 0.0),
+            (&mut visuals.widgets.open, hover_fill, 0.12),
         ] {
             widget.bg_fill = fill;
             widget.weak_bg_fill = fill;
             widget.bg_stroke = Stroke::new(1.0, with_alpha(theme.muted_color(), stroke_alpha));
             widget.fg_stroke = Stroke::new(1.0, theme.text_color());
-            widget.corner_radius = (radius * 0.6).into();
+            widget.corner_radius = radius.into();
             widget.expansion = 0.0;
         }
         ctx.set_visuals(visuals);
@@ -756,12 +1047,12 @@ impl ResourcesApp {
             style
                 .text_styles
                 .insert(egui::TextStyle::Monospace, egui::FontId::monospace(base));
-            style.spacing.item_spacing = Vec2::new(theme.spacing.max(4.0), 6.0);
-            style.spacing.button_padding = Vec2::new(10.0, 5.0);
-            style.spacing.interact_size.y = 26.0;
-            style.spacing.slider_width = 180.0;
+            style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+            style.spacing.button_padding = Vec2::new(8.0, 4.0);
+            style.spacing.interact_size.y = 24.0;
+            style.spacing.slider_width = 160.0;
             style.spacing.combo_width = 150.0;
-            style.spacing.scroll.bar_width = 8.0;
+            style.spacing.scroll.bar_width = 6.0;
             style.spacing.scroll.floating = true;
         });
     }
@@ -771,7 +1062,6 @@ impl ResourcesApp {
                 egui::Label::new(
                     RichText::new("ResourcesMonitor")
                         .size(self.theme.title_size)
-                        .strong()
                         .color(self.theme.text_color()),
                 )
                 .sense(egui::Sense::click_and_drag()),
@@ -888,56 +1178,51 @@ impl ResourcesApp {
                     groups.push((group, vec![metric]));
                 }
             }
-            for (group, items) in groups {
-                egui::Frame::new()
-                    .fill(with_opacity(
-                        self.theme.panel_color(),
-                        self.settings.opacity,
-                    ))
-                    .stroke(Stroke::new(1.0, with_alpha(self.theme.muted_color(), 0.22)))
-                    .corner_radius(self.theme.corner_radius)
-                    .inner_margin(egui::Margin::symmetric(12, 9))
-                    .show(ui, |ui| {
+            for (index, (group, items)) in groups.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                }
+                ui.label(
+                    RichText::new(self.i18n.t(&format!("group_{group}")))
+                        .size(11.0)
+                        .color(self.theme.muted_color()),
+                );
+                ui.add_space(4.0);
+                for metric in items {
+                    let (value, fraction, color) = self.metric_display(&metric.key);
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(self.i18n.t(&format!("group_{group}")))
-                                .size((self.theme.font_size - 2.0).max(10.0))
-                                .strong()
-                                .color(self.theme.accent_color()),
+                            RichText::new(self.metric_label(metric))
+                                .size(12.0)
+                                .color(self.theme.muted_color()),
                         );
-                        ui.add_space(2.0);
-                        for metric in &items {
-                            let (value, fraction, color) = self.metric_display(&metric.key);
-                            ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if !metric.unit.is_empty() {
                                 ui.label(
-                                    RichText::new(self.metric_label(metric))
-                                        .size(self.theme.font_size)
+                                    RichText::new(&metric.unit)
+                                        .size(10.0)
                                         .color(self.theme.muted_color()),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if !metric.unit.is_empty() {
-                                            ui.label(
-                                                RichText::new(&metric.unit)
-                                                    .size((self.theme.font_size - 2.0).max(10.0))
-                                                    .color(self.theme.muted_color()),
-                                            );
-                                        }
-                                        ui.label(
-                                            RichText::new(value)
-                                                .family(egui::FontFamily::Monospace)
-                                                .size(self.theme.font_size + 2.0)
-                                                .strong()
-                                                .color(color),
-                                        );
-                                    },
-                                );
-                            });
-                            metric_bar(ui, fraction, color, self.theme.bar_bg());
-                            ui.add_space(3.0);
-                        }
+                            }
+                            ui.label(
+                                RichText::new(value)
+                                    .family(egui::FontFamily::Monospace)
+                                    .size(15.0)
+                                    .color(color),
+                            );
+                        });
                     });
-                ui.add_space(self.theme.spacing.max(4.0));
+                    let bar_color = if color == self.theme.text_color() {
+                        with_alpha(self.theme.accent_color(), 0.75)
+                    } else {
+                        color
+                    };
+                    metric_bar(ui, fraction, bar_color, self.theme.bar_bg());
+                    ui.add_space(6.0);
+                }
             }
             self.plugin_metrics_ui(ui);
             ui.label(
@@ -977,7 +1262,7 @@ impl ResourcesApp {
             let columns = metrics.len().div_ceil(2);
             egui::Grid::new("strip-grid")
                 .num_columns(columns.max(1))
-                .spacing([14.0, 2.0])
+                .spacing([20.0, 4.0])
                 .show(ui, |ui| {
                     for (index, metric) in metrics.iter().enumerate() {
                         self.strip_metric(ui, &metric.key, &metric.short_label, &metric.unit);
@@ -990,38 +1275,27 @@ impl ResourcesApp {
     }
     fn strip_metric(&mut self, ui: &mut egui::Ui, key: &str, label: &str, unit: &str) {
         let (value, _fraction, color) = self.metric_display(key);
-        egui::Frame::new()
-            .fill(with_opacity(
-                self.theme.panel_color(),
-                self.settings.opacity,
-            ))
-            .stroke(Stroke::new(1.0, with_alpha(self.theme.muted_color(), 0.22)))
-            .corner_radius(999.0)
-            .inner_margin(egui::Margin::symmetric(9, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(
-                        RichText::new(label)
-                            .size((self.theme.font_size - 2.0).max(10.0))
-                            .color(self.theme.muted_color()),
-                    );
-                    ui.label(
-                        RichText::new(value)
-                            .family(egui::FontFamily::Monospace)
-                            .size(self.theme.font_size)
-                            .strong()
-                            .color(color),
-                    );
-                    if !unit.is_empty() {
-                        ui.label(
-                            RichText::new(unit)
-                                .size((self.theme.font_size - 3.0).max(9.0))
-                                .color(self.theme.muted_color()),
-                        );
-                    }
-                });
-            });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                RichText::new(label)
+                    .size(11.0)
+                    .color(self.theme.muted_color()),
+            );
+            ui.label(
+                RichText::new(value)
+                    .family(egui::FontFamily::Monospace)
+                    .size(13.0)
+                    .color(color),
+            );
+            if !unit.is_empty() {
+                ui.label(
+                    RichText::new(unit)
+                        .size(10.0)
+                        .color(self.theme.muted_color()),
+                );
+            }
+        });
     }
     fn plugin_metrics_ui(&self, ui: &mut egui::Ui) {
         if self.snapshot.plugin_metrics.is_empty() {
@@ -1030,8 +1304,8 @@ impl ResourcesApp {
         ui.add_space(4.0);
         ui.label(
             RichText::new(self.i18n.t("group_plugins"))
-                .color(self.theme.accent_color())
-                .strong(),
+                .size(11.0)
+                .color(self.theme.muted_color()),
         );
         for (key, value) in &self.snapshot.plugin_metrics {
             ui.horizontal(|ui| {
@@ -1111,16 +1385,27 @@ impl ResourcesApp {
                 &format!("{:.1}%", s.cpu.usage_percent),
                 &s.cpu.brand,
             );
+            let mut memory_detail = format!(
+                "{} / {}",
+                format_bytes(s.memory.used_bytes),
+                format_bytes(s.memory.total_bytes)
+            );
+            if let Some(committed) = s.memory.committed_bytes {
+                memory_detail.push_str(&format!(
+                    " · {} {}",
+                    self.i18n.t("metric.mem.committed"),
+                    format_bytes(committed)
+                ));
+                if let Some(percent) = s.memory.commit_percent() {
+                    memory_detail.push_str(&format!(" ({percent:.0}%)"));
+                }
+            }
             card(
                 ui,
                 &self.theme,
                 self.i18n.t("group_mem"),
                 &format!("{:.1}%", s.memory.usage_percent()),
-                &format!(
-                    "{} / {}",
-                    format_bytes(s.memory.used_bytes),
-                    format_bytes(s.memory.total_bytes)
-                ),
+                &memory_detail,
             );
             if let Some(gpu) = s.primary_gpu() {
                 card(
@@ -1135,18 +1420,53 @@ impl ResourcesApp {
                 ui,
                 &self.theme,
                 "FPS",
-                &opt_f32(s.fps.fps, 0),
+                &opt_f32(s.fps.available.then_some(s.fps.fps).flatten(), 0),
                 &s.fps.message,
             );
+            let mut battery_detail = match s.battery.power_w {
+                Some(watts) => format!("{watts:+.1} W"),
+                None => String::new(),
+            };
+            if let Some(volts) = s.battery.voltage_v {
+                if !battery_detail.is_empty() {
+                    battery_detail.push_str(" · ");
+                }
+                battery_detail.push_str(&format!("{volts:.2} V"));
+                if let Some(amps) = s.battery.current_a {
+                    battery_detail.push_str(&format!(" {amps:+.2} A"));
+                }
+            }
+            if let Some(health) = s.battery.health_percent {
+                if !battery_detail.is_empty() {
+                    battery_detail.push_str(" · ");
+                }
+                battery_detail.push_str(&format!("{} {health:.0}%", self.i18n.t("battery_health")));
+                if let (Some(full), Some(designed)) = (
+                    s.battery.full_charged_capacity_mwh,
+                    s.battery.designed_capacity_mwh,
+                ) {
+                    battery_detail.push_str(&format!(
+                        " ({:.1}/{:.1} Wh)",
+                        full as f32 / 1000.0,
+                        designed as f32 / 1000.0
+                    ));
+                }
+            }
+            if let Some(cycles) = s.battery.cycle_count {
+                if !battery_detail.is_empty() {
+                    battery_detail.push_str(" · ");
+                }
+                battery_detail.push_str(&format!("{} {cycles}", self.i18n.t("battery_cycles")));
+            }
+            if battery_detail.is_empty() {
+                battery_detail = s.battery.source.clone();
+            }
             card(
                 ui,
                 &self.theme,
                 self.i18n.t("group_battery"),
                 &format!("{}%", opt_f32(s.battery.percent, 0)),
-                &match s.battery.power_w {
-                    Some(watts) => format!("{watts:+.1} W · {}", s.battery.source),
-                    None => s.battery.source.clone(),
-                },
+                &battery_detail,
             );
             if let Some(net) = s.primary_network() {
                 card(
@@ -1162,22 +1482,66 @@ impl ResourcesApp {
                 );
             }
         });
+        let mut counts_line = String::new();
+        for (key, count) in [
+            ("metric.sys.processes", s.process_count),
+            ("metric.sys.threads", s.thread_count),
+            ("metric.sys.handles", s.handle_count),
+        ] {
+            if let Some(count) = count {
+                if !counts_line.is_empty() {
+                    counts_line.push_str(" · ");
+                }
+                counts_line.push_str(&format!("{} {count}", self.i18n.t(key)));
+            }
+        }
+        if !counts_line.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(counts_line)
+                    .size(11.0)
+                    .color(self.theme.muted_color()),
+            );
+        }
         ui.add_space(8.0);
-        ui.label(RichText::new(self.i18n.t("per_core")).strong());
+        ui.label(
+            RichText::new(self.i18n.t("per_core"))
+                .size(11.0)
+                .color(self.theme.muted_color()),
+        );
         ui.horizontal_wrapped(|ui| {
             for (i, usage) in s.cpu.per_core_percent.iter().enumerate() {
                 ui.vertical(|ui| {
-                    ui.label(format!("{i}"));
-                    ui.add(
-                        egui::ProgressBar::new(usage / 100.0)
-                            .desired_width(54.0)
-                            .text(format!("{usage:.0}%")),
+                    ui.set_width(54.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(
+                            RichText::new(format!("{i}"))
+                                .size(10.0)
+                                .color(self.theme.muted_color()),
+                        );
+                        ui.label(
+                            RichText::new(format!("{usage:.0}%"))
+                                .family(egui::FontFamily::Monospace)
+                                .size(11.0)
+                                .color(self.theme.text_color()),
+                        );
+                    });
+                    metric_bar(
+                        ui,
+                        usage / 100.0,
+                        with_alpha(self.theme.accent_color(), 0.75),
+                        self.theme.bar_bg(),
                     );
                 });
             }
         });
         ui.columns(2, |cols| {
-            cols[0].label(RichText::new(self.i18n.t("disks")).strong());
+            cols[0].label(
+                RichText::new(self.i18n.t("disks"))
+                    .size(11.0)
+                    .color(self.theme.muted_color()),
+            );
             for disk in &s.disks {
                 let mut line = format!(
                     "{} {} · {:.1}% · R {} W {}",
@@ -1195,7 +1559,11 @@ impl ResourcesApp {
                 }
                 cols[0].label(line);
             }
-            cols[1].label(RichText::new(self.i18n.t("networks")).strong());
+            cols[1].label(
+                RichText::new(self.i18n.t("networks"))
+                    .size(11.0)
+                    .color(self.theme.muted_color()),
+            );
             for net in &s.networks {
                 cols[1].label(format!(
                     "{} {} · ↓ {} ↑ {}",
@@ -1246,8 +1614,12 @@ impl ResourcesApp {
             _ => processes.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent)),
         }
         let search = self.process_search.to_lowercase();
+        let tree_index: Vec<(u32, Option<u32>, u64)> = processes
+            .iter()
+            .map(|p| (p.pid, p.parent_pid, p.start_time))
+            .collect();
         egui::Grid::new("processes")
-            .striped(true)
+            .striped(false)
             .num_columns(7)
             .show(ui, |ui| {
                 for h in [
@@ -1275,11 +1647,12 @@ impl ResourcesApp {
                     let name_response = ui
                         .add(egui::Label::new(&process.name).sense(egui::Sense::click()))
                         .on_hover_text(process.exe.clone().unwrap_or_default());
-                    let (pid, start_time, name, exe) = (
+                    let (pid, start_time, name, exe, command_line) = (
                         process.pid,
                         process.start_time,
                         process.name.clone(),
                         process.exe.clone(),
+                        process.command_line.clone(),
                     );
                     name_response.context_menu(|ui| {
                         if ui.button(self.i18n.t("copy_pid")).clicked() {
@@ -1298,6 +1671,24 @@ impl ResourcesApp {
                         }
                         if ui
                             .add_enabled(
+                                command_line.is_some(),
+                                egui::Button::new(self.i18n.t("copy_command_line")),
+                            )
+                            .clicked()
+                            && let Some(cmd) = &command_line
+                        {
+                            ui.ctx().copy_text(cmd.clone());
+                            // Status shows only the label: command lines can
+                            // be long and may contain sensitive arguments.
+                            self.status = format!(
+                                "{}: {}",
+                                self.i18n.t("copied"),
+                                self.i18n.t("copy_command_line")
+                            );
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
                                 exe.is_some(),
                                 egui::Button::new(self.i18n.t("open_file_location")),
                             )
@@ -1311,10 +1702,159 @@ impl ResourcesApp {
                                 };
                             ui.close();
                         }
+                        // Priority classes are a Windows concept; elsewhere
+                        // the submenu stays visible but disabled rather
+                        // than pretending a nice value maps onto it.
+                        ui.add_enabled_ui(cfg!(windows), |ui| {
+                            ui.menu_button(self.i18n.t("set_priority"), |ui| {
+                                if !matches!(
+                                    self.priority_cache,
+                                    Some((cached_pid, cached_start, _))
+                                        if cached_pid == pid && cached_start == start_time
+                                ) {
+                                    self.priority_cache =
+                                        Some((pid, start_time, platform::process_priority(pid)));
+                                }
+                                let current = self.priority_cache.and_then(|(_, _, class)| class);
+                                if current == Some(ProcessPriority::Realtime) {
+                                    // Reported but never offered as a target.
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new(
+                                            self.i18n.t(ProcessPriority::Realtime.i18n_key()),
+                                        ),
+                                    );
+                                    ui.separator();
+                                }
+                                for priority in ProcessPriority::SETTABLE {
+                                    if ui
+                                        .selectable_label(
+                                            current == Some(priority),
+                                            self.i18n.t(priority.i18n_key()),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ =
+                                            self.command_tx.send(CollectorCommand::SetPriority(
+                                                pid, start_time, priority,
+                                            ));
+                                        self.priority_cache = None;
+                                        self.status = format!(
+                                            "{}: {} (PID {pid})",
+                                            self.i18n.t("set_priority"),
+                                            self.i18n.t(priority.i18n_key())
+                                        );
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                        // Affinity masks are likewise Windows-only here;
+                        // elsewhere the submenu stays visible but disabled.
+                        ui.add_enabled_ui(cfg!(windows), |ui| {
+                            ui.menu_button(self.i18n.t("set_affinity"), |ui| {
+                                if !matches!(
+                                    self.affinity_cache,
+                                    Some((cached_pid, cached_start, _))
+                                        if cached_pid == pid && cached_start == start_time
+                                ) {
+                                    self.affinity_cache =
+                                        Some((pid, start_time, platform::process_affinity(pid)));
+                                }
+                                let Some((mask, system_mask)) =
+                                    self.affinity_cache.and_then(|(_, _, masks)| masks)
+                                else {
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new(self.i18n.t("affinity_unavailable")),
+                                    );
+                                    return;
+                                };
+                                if ui
+                                    .selectable_label(
+                                        mask == system_mask,
+                                        self.i18n.t("affinity_all_cores"),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self.command_tx.send(CollectorCommand::SetAffinity(
+                                        pid,
+                                        start_time,
+                                        system_mask,
+                                    ));
+                                    self.affinity_cache = None;
+                                    self.status = format!(
+                                        "{}: {} (PID {pid})",
+                                        self.i18n.t("set_affinity"),
+                                        self.i18n.t("affinity_all_cores")
+                                    );
+                                    ui.close();
+                                }
+                                ui.separator();
+                                // Many-core machines: keep the submenu
+                                // scrollable instead of screen-high.
+                                egui::ScrollArea::vertical()
+                                    .max_height(320.0)
+                                    .show(ui, |ui| {
+                                        for cpu in platform::affinity_cpus(system_mask) {
+                                            let mut selected = mask & (1u64 << cpu) != 0;
+                                            // The last remaining CPU cannot
+                                            // be unchecked.
+                                            let sole = selected && mask.count_ones() == 1;
+                                            if ui
+                                                .add_enabled(
+                                                    !sole,
+                                                    egui::Checkbox::new(
+                                                        &mut selected,
+                                                        format!("CPU {cpu}"),
+                                                    ),
+                                                )
+                                                .changed()
+                                                && let Some(next) = platform::toggle_affinity(
+                                                    mask,
+                                                    system_mask,
+                                                    cpu,
+                                                )
+                                            {
+                                                let _ = self.command_tx.send(
+                                                    CollectorCommand::SetAffinity(
+                                                        pid, start_time, next,
+                                                    ),
+                                                );
+                                                // Optimistic: keep the menu
+                                                // open for further toggles;
+                                                // a failure still arrives
+                                                // via the status message.
+                                                self.affinity_cache = Some((
+                                                    pid,
+                                                    start_time,
+                                                    Some((next, system_mask)),
+                                                ));
+                                                self.status = format!(
+                                                    "{}: CPU {} (PID {pid})",
+                                                    self.i18n.t("set_affinity"),
+                                                    platform::format_affinity_cpus(next)
+                                                );
+                                            }
+                                        }
+                                    });
+                            });
+                        });
                         ui.separator();
                         if ui.button(self.i18n.t("kill_process")).clicked() {
                             self.confirm =
                                 Some(ConfirmAction::KillProcess(pid, start_time, name.clone()));
+                            ui.close();
+                        }
+                        if ui.button(self.i18n.t("kill_process_tree")).clicked() {
+                            let descendants =
+                                process_tree_order(pid, &tree_index).len().saturating_sub(1);
+                            self.confirm = Some(ConfirmAction::KillProcessTree(
+                                pid,
+                                start_time,
+                                name.clone(),
+                                descendants,
+                            ));
                             ui.close();
                         }
                     });
@@ -1423,7 +1963,7 @@ impl ResourcesApp {
         ui.label(RichText::new(self.i18n.t("sensor_note")).color(self.theme.muted_color()));
         let search = self.sensor_search.to_lowercase();
         egui::Grid::new("sensors")
-            .striped(true)
+            .striped(false)
             .num_columns(6)
             .show(ui, |ui| {
                 for h in [
@@ -1693,6 +2233,20 @@ impl ResourcesApp {
                         }
                     }
                 });
+            ui.label(self.i18n.t("color_accent"));
+            let mut accent = if self.settings.accent_color.starts_with('#') {
+                parse_color(&self.settings.accent_color)
+            } else {
+                self.theme.accent_color()
+            };
+            if ui.color_edit_button_srgba(&mut accent).changed() {
+                self.settings.accent_color = color_to_hex(accent);
+                changed = true;
+            }
+            if !self.settings.accent_color.is_empty() && ui.small_button("✕").clicked() {
+                self.settings.accent_color.clear();
+                changed = true;
+            }
         });
         changed |= ui
             .add(
@@ -2042,6 +2596,7 @@ impl ResourcesApp {
         };
         let (title,body)=match &action{
             ConfirmAction::KillProcess(pid,_,name)=>(self.i18n.t("confirm_end_process"),format!("End {name} (PID {pid})? Unsaved work in that process may be lost.")),
+            ConfirmAction::KillProcessTree(pid,_,name,descendants)=>(self.i18n.t("confirm_end_process_tree"),format!("End {name} (PID {pid}) and its {descendants} descendant process(es)? Unsaved work in those processes may be lost.")),
             ConfirmAction::RestartExplorer=>(self.i18n.t("confirm_restart_explorer"),"Desktop/taskbar will disappear briefly.".into()),
             ConfirmAction::CleanTemp=>(self.i18n.t("confirm_clean_temp"),"Delete files under your user Temp directory where possible.".into()),
             ConfirmAction::Shutdown(minutes)=>(self.i18n.t("confirm_shutdown"),format!("Windows will shut down in {minutes} minutes. You can cancel from Toolbox.")),
@@ -2070,6 +2625,10 @@ impl ResourcesApp {
                 ConfirmAction::KillProcess(pid, start, _) => {
                     let _ = self.command_tx.send(CollectorCommand::Kill(pid, start));
                     "ending process…".into()
+                }
+                ConfirmAction::KillProcessTree(pid, start, _, _) => {
+                    let _ = self.command_tx.send(CollectorCommand::KillTree(pid, start));
+                    "ending process tree…".into()
                 }
                 ConfirmAction::RestartExplorer => platform::restart_explorer()
                     .map(|_| "Explorer restarted".into())
@@ -2113,43 +2672,32 @@ fn with_opacity(color: Color32, opacity: f32) -> Color32 {
     )
 }
 fn card(ui: &mut egui::Ui, theme: &Theme, title: &str, value: &str, subtitle: &str) {
-    egui::Frame::new()
-        .fill(theme.panel_color())
-        .stroke(Stroke::new(1.0, with_alpha(theme.muted_color(), 0.25)))
-        .corner_radius(theme.corner_radius)
-        .inner_margin(egui::Margin::symmetric(14, 11))
-        .show(ui, |ui| {
-            ui.set_min_width(168.0);
-            ui.label(
-                RichText::new(title)
-                    .size((theme.font_size - 2.0).max(10.0))
-                    .strong()
-                    .color(theme.muted_color()),
-            );
-            ui.label(
-                RichText::new(value)
-                    .family(egui::FontFamily::Monospace)
-                    .size(26.0)
-                    .strong()
-                    .color(theme.text_color()),
-            );
-            ui.label(
-                RichText::new(subtitle)
-                    .size((theme.font_size - 2.0).max(10.0))
-                    .color(theme.muted_color()),
-            );
-        });
+    ui.vertical(|ui| {
+        ui.set_min_width(150.0);
+        ui.label(RichText::new(title).size(11.0).color(theme.muted_color()));
+        ui.label(
+            RichText::new(value)
+                .family(egui::FontFamily::Monospace)
+                .size(24.0)
+                .color(theme.text_color()),
+        );
+        ui.label(
+            RichText::new(subtitle)
+                .size(11.0)
+                .color(theme.muted_color()),
+        );
+    });
 }
 fn metric_bar(ui: &mut egui::Ui, fraction: f32, color: Color32, track: Color32) {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 2.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, with_alpha(track, 0.85));
+    painter.rect_filled(rect, 1.0, track);
     let filled = fraction.clamp(0.0, 1.0);
     if filled > 0.0 {
         let mut fill_rect = rect;
-        fill_rect.set_width((rect.width() * filled).max(6.0));
-        painter.rect_filled(fill_rect, 3.0, color);
+        fill_rect.set_width((rect.width() * filled).max(2.0));
+        painter.rect_filled(fill_rect, 1.0, color);
     }
 }
 fn with_alpha(color: Color32, alpha: f32) -> Color32 {
@@ -2197,6 +2745,7 @@ fn is_default_metric_label(metric: &crate::config::MetricConfig) -> bool {
             | ("gpu.power", "GPU Power")
             | ("gpu.fan", "GPU Fan")
             | ("mem.load", "Memory")
+            | ("mem.committed", "Committed Memory")
             | ("disk.read", "Disk Read")
             | ("disk.write", "Disk Write")
             | ("disk.temp", "Disk Temperature")
@@ -2206,17 +2755,24 @@ fn is_default_metric_label(metric: &crate::config::MetricConfig) -> bool {
             | ("net.up", "Upload")
             | ("battery.percent", "Battery")
             | ("battery.power", "Battery Power")
+            | ("battery.health", "Battery Health")
+            | ("battery.cycles", "Battery Cycles")
+            | ("battery.voltage", "Battery Voltage")
+            | ("battery.current", "Battery Current")
             | ("fps", "FPS")
             | ("mobo.temp", "Motherboard")
             | ("case.fan", "Case Fan")
+            | ("sys.processes", "Processes")
+            | ("sys.threads", "Threads")
+            | ("sys.handles", "Handles")
     )
 }
 fn chart(ui: &mut egui::Ui, label: &str, values: &[f64], fixed_max: f64, color: Color32) {
-    ui.label(RichText::new(label).strong());
+    ui.label(RichText::new(label).size(11.0));
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8.0, Color32::from_black_alpha(36));
+
     for i in 1..4 {
         let y = rect.top() + rect.height() * i as f32 / 4.0;
         painter.line_segment(
@@ -2224,7 +2780,7 @@ fn chart(ui: &mut egui::Ui, label: &str, values: &[f64], fixed_max: f64, color: 
                 egui::pos2(rect.left() + 6.0, y),
                 egui::pos2(rect.right() - 6.0, y),
             ],
-            Stroke::new(1.0, Color32::from_white_alpha(18)),
+            Stroke::new(1.0, with_alpha(color, 0.12)),
         );
     }
     if values.len() < 2 {
@@ -2245,17 +2801,9 @@ fn chart(ui: &mut egui::Ui, label: &str, values: &[f64], fixed_max: f64, color: 
             egui::pos2(x, y)
         })
         .collect();
-    let mut area = points.clone();
-    area.push(egui::pos2(inner.right(), inner.bottom()));
-    area.push(egui::pos2(inner.left(), inner.bottom()));
-    painter.add(egui::Shape::convex_polygon(
-        area,
-        with_alpha(color, 0.16),
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::line(points.clone(), Stroke::new(2.0, color)));
+    painter.add(egui::Shape::line(points.clone(), Stroke::new(1.5, color)));
     if let Some(last) = points.last() {
-        painter.circle_filled(*last, 3.0, color);
+        painter.circle_filled(*last, 2.0, color);
     }
     if response.hovered() {
         response.on_hover_text(format!("max {max:.1}"));
@@ -2263,9 +2811,8 @@ fn chart(ui: &mut egui::Ui, label: &str, values: &[f64], fixed_max: f64, color: 
 }
 fn format_metric(key: &str, value: f64, snapshot: &Snapshot, settings: &Settings) -> (String, f32) {
     match key {
-        "cpu.load" | "gpu.load" | "gpu.vram" | "disk.activity" | "battery.percent" => {
-            (format!("{value:.1}"), (value / 100.0) as f32)
-        }
+        "cpu.load" | "gpu.load" | "gpu.vram" | "disk.activity" | "battery.percent"
+        | "battery.health" => (format!("{value:.1}"), (value / 100.0) as f32),
         "mem.load" => {
             if settings.memory_display_percent {
                 (format!("{value:.1}"), (value / 100.0) as f32)
@@ -2280,12 +2827,28 @@ fn format_metric(key: &str, value: f64, snapshot: &Snapshot, settings: &Settings
             format_bytes(value as u64),
             snapshot.memory.usage_percent() / 100.0,
         ),
+        // Committed charge: bytes, bar against the commit limit.
+        "mem.committed" => (
+            format_bytes(value as u64),
+            snapshot.memory.commit_percent().unwrap_or(0.0) / 100.0,
+        ),
+        // System totals: plain counts, bars scaled to busy-desktop
+        // magnitudes so movement stays visible.
+        "sys.processes" => (format!("{value:.0}"), (value / 500.0) as f32),
+        "sys.threads" => (format!("{value:.0}"), (value / 10_000.0) as f32),
+        "sys.handles" => (format!("{value:.0}"), (value / 500_000.0) as f32),
         "cpu.temp" | "gpu.temp" | "disk.temp" | "mobo.temp" => {
             (format!("{value:.0}"), (value / 110.0) as f32)
         }
         "cpu.clock" | "gpu.clock" => (format!("{value:.0}"), (value / 6000.0) as f32),
         // Signed: positive while charging, negative while discharging.
         "battery.power" => (format!("{value:+.1}"), (value.abs() / 100.0) as f32),
+        // Cycle count: plain integer, bar scaled to 1000 cycles.
+        "battery.cycles" => (format!("{value:.0}"), (value / 1000.0) as f32),
+        // Terminal voltage: two decimals, bar scaled to 20 V.
+        "battery.voltage" => (format!("{value:.2}"), (value / 20.0) as f32),
+        // Signed like power: positive charging, negative discharging.
+        "battery.current" => (format!("{value:+.2}"), (value.abs() / 5.0) as f32),
         "cpu.power" => (
             format!("{value:.0}"),
             (value / settings.recorded_max_cpu_power_w.max(1.0) as f64) as f32,
@@ -2311,35 +2874,62 @@ fn format_metric(key: &str, value: f64, snapshot: &Snapshot, settings: &Settings
     }
 }
 fn threshold_color(key: &str, value: f64, settings: &Settings, theme: &Theme) -> Color32 {
-    let (warn, crit) = if key.contains("temp") {
-        (settings.thresholds.temp_warn, settings.thresholds.temp_crit)
-    } else if key.starts_with("disk.") && (key.contains("read") || key.contains("write")) {
-        (
+    // Battery health and charge are inverted: low is bad. A full
+    // battery must not render as critical while an empty one looks
+    // fine.
+    if key == "battery.health" {
+        return if value < 60.0 {
+            theme.crit_color()
+        } else if value < 80.0 {
+            theme.warn_color()
+        } else {
+            theme.text_color()
+        };
+    }
+    if key == "battery.percent" {
+        return if value < 10.0 {
+            theme.crit_color()
+        } else if value < 20.0 {
+            theme.warn_color()
+        } else {
+            theme.text_color()
+        };
+    }
+    // Only metrics whose unit matches a configured threshold get an
+    // alarm color. Everything else — clocks (MHz), power (W), fans
+    // (RPM), FPS, byte counts, cycle count, plugin values of unknown
+    // unit — stays neutral: the load thresholds (60/85 %) used to be
+    // the fallback for all of them, so a 4.2 GHz clock, a 2000 RPM
+    // fan, 144 FPS and a 95 % battery all rendered permanently red.
+    let (warn, crit) = match key {
+        "cpu.temp" | "gpu.temp" | "disk.temp" | "mobo.temp" => {
+            (settings.thresholds.temp_warn, settings.thresholds.temp_crit)
+        }
+        "disk.read" | "disk.write" => (
             settings.thresholds.disk_warn_mb * 1024.0 * 1024.0,
             settings.thresholds.disk_crit_mb * 1024.0 * 1024.0,
-        )
-    } else if key == "disk.queue" {
+        ),
         // Sustained average queue above ~4 means requests are waiting.
-        (4.0, 8.0)
-    } else if key == "net.up" {
-        (
+        "disk.queue" => (4.0, 8.0),
+        "net.up" => (
             settings.thresholds.net_up_warn_mb * 1024.0 * 1024.0,
             settings.thresholds.net_up_crit_mb * 1024.0 * 1024.0,
-        )
-    } else if key == "net.down" {
-        (
+        ),
+        "net.down" => (
             settings.thresholds.net_down_warn_mb * 1024.0 * 1024.0,
             settings.thresholds.net_down_crit_mb * 1024.0 * 1024.0,
-        )
-    } else {
-        (settings.thresholds.load_warn, settings.thresholds.load_crit)
+        ),
+        "cpu.load" | "gpu.load" | "gpu.vram" | "mem.load" | "disk.activity" => {
+            (settings.thresholds.load_warn, settings.thresholds.load_crit)
+        }
+        _ => return theme.text_color(),
     };
     if value >= crit {
         theme.crit_color()
     } else if value >= warn {
         theme.warn_color()
     } else {
-        theme.safe_color()
+        theme.text_color()
     }
 }
 fn opt_f64(value: Option<f64>) -> String {
@@ -2390,4 +2980,184 @@ fn create_tray(i18n: &I18n) -> Option<tray_icon::TrayIcon> {
         .with_icon(icon)
         .build()
         .ok()
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::{
+        DisplayMode, SNAPSHOT_QUEUE_CAPACITY, Settings, Snapshot, SnapshotQueue, Theme, Vec2,
+        clamped_window_position, egui, threshold_color, window_target,
+    };
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(width, height))
+    }
+
+    #[test]
+    fn clamp_to_screen_keeps_secondary_monitor_placement() {
+        // Virtual screen spanning two 1920×1080 monitors: a panel on
+        // the secondary is inside the bounds and must not be yanked
+        // back to the primary (clamping into [0, monitor_size] would).
+        let bounds = rect(0.0, 0.0, 3840.0, 1080.0);
+        assert_eq!(
+            clamped_window_position(rect(2000.0, 100.0, 280.0, 620.0), bounds),
+            None
+        );
+        // Sub-point overflow from DPI rounding is left alone so the
+        // clamp cannot fight the OS every frame.
+        assert_eq!(
+            clamped_window_position(rect(-0.5, 100.0, 280.0, 620.0), bounds),
+            None
+        );
+    }
+
+    #[test]
+    fn clamp_to_screen_rescues_off_screen_window() {
+        // Position saved on a monitor that is no longer attached:
+        // entirely right of / below the remaining 1920×1080 screen.
+        let bounds = rect(0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(
+            clamped_window_position(rect(5000.0, 2000.0, 280.0, 620.0), bounds),
+            Some(egui::pos2(1920.0 - 280.0, 1080.0 - 620.0))
+        );
+        // Partial overflow past the left/top of a virtual screen
+        // whose left monitor has negative coordinates.
+        let bounds = rect(-1920.0, -200.0, 3840.0, 1280.0);
+        assert_eq!(
+            clamped_window_position(rect(-2000.0, -260.0, 280.0, 620.0), bounds),
+            Some(egui::pos2(-1920.0, -200.0))
+        );
+        // A window larger than the bounds pins to the top-left
+        // instead of clamping with min > max.
+        assert_eq!(
+            clamped_window_position(rect(100.0, 100.0, 4000.0, 2000.0), bounds),
+            Some(egui::pos2(-1920.0, -200.0))
+        );
+    }
+
+    fn settings(mode: DisplayMode) -> Settings {
+        Settings {
+            mode,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unchanged_target_is_not_resent_so_dashboard_can_resize() {
+        // The dashboard target is constant frame to frame: apply_window
+        // sends it once on entering the mode and then leaves the window
+        // alone, so a user resize/maximise is not forced back.
+        let s = settings(DisplayMode::Dashboard);
+        let monitor = Vec2::new(1920.0, 1080.0);
+        let first = window_target(&s, false, 0, 24.0, monitor);
+        let second = window_target(&s, false, 0, 24.0, monitor);
+        assert_eq!(first, second);
+        assert_eq!(first.size, Vec2::new(1180.0, 760.0));
+        assert!(first.decorations);
+        assert_eq!(first.position, None);
+        // Entering another mode is a new target and is applied.
+        let panel = window_target(&settings(DisplayMode::Panel), false, 10, 24.0, monitor);
+        assert_ne!(first, panel);
+        assert!(!panel.decorations);
+    }
+
+    #[test]
+    fn panel_height_tracks_metrics_and_collapse_without_panicking() {
+        let s = settings(DisplayMode::Panel);
+        let monitor = Vec2::new(1920.0, 1080.0);
+        let few = window_target(&s, false, 2, 24.0, monitor);
+        let many = window_target(&s, false, 20, 24.0, monitor);
+        assert_eq!(few.size.y, 260.0);
+        assert_eq!(many.size.y, 20.0 * 24.0 + 110.0);
+        assert_ne!(few, many);
+        let collapsed = window_target(&s, true, 20, 24.0, monitor);
+        assert_eq!(collapsed.size.y, 28.0);
+        // A monitor shorter than 300 points (small display, large UI
+        // scale) used to panic in clamp(260, monitor.y - 40).
+        let tiny = window_target(&s, false, 20, 24.0, Vec2::new(800.0, 240.0));
+        assert_eq!(tiny.size.y, 200.0);
+    }
+
+    #[test]
+    fn taskbar_target_moves_only_when_inputs_change() {
+        let mut s = settings(DisplayMode::Taskbar);
+        let monitor = Vec2::new(1920.0, 1080.0);
+        let first = window_target(&s, false, 0, 24.0, monitor);
+        assert_eq!(first, window_target(&s, false, 0, 24.0, monitor));
+        assert!(first.position.is_some());
+        s.taskbar_offset = 48.0;
+        assert_ne!(first, window_target(&s, false, 0, 24.0, monitor));
+        // A different monitor size repositions/resizes the strip.
+        assert_ne!(
+            first,
+            window_target(&s, false, 0, 24.0, Vec2::new(2560.0, 1440.0))
+        );
+    }
+
+    #[test]
+    fn snapshot_queue_is_bounded_and_keeps_newest() {
+        let queue = SnapshotQueue::default();
+        let at = |ms: i64| Snapshot {
+            timestamp_unix_ms: ms,
+            ..Default::default()
+        };
+        // Under capacity nothing is dropped and order is preserved.
+        queue.push(at(1));
+        queue.push(at(2));
+        let drained: Vec<i64> = queue.drain().iter().map(|s| s.timestamp_unix_ms).collect();
+        assert_eq!(drained, vec![1, 2]);
+        assert!(queue.drain().is_empty());
+        // A UI that does not poll (minimized/hidden) must not let
+        // snapshots accumulate without bound: only the newest
+        // SNAPSHOT_QUEUE_CAPACITY survive, oldest dropped first.
+        for ms in 0..(SNAPSHOT_QUEUE_CAPACITY as i64 + 5) {
+            queue.push(at(ms));
+        }
+        let drained: Vec<i64> = queue.drain().iter().map(|s| s.timestamp_unix_ms).collect();
+        assert_eq!(drained.len(), SNAPSHOT_QUEUE_CAPACITY);
+        assert_eq!(drained.first(), Some(&5));
+        assert_eq!(drained.last(), Some(&(SNAPSHOT_QUEUE_CAPACITY as i64 + 4)));
+    }
+
+    #[test]
+    fn threshold_colors_only_apply_to_matching_units() {
+        let settings = Settings::default();
+        let theme = Theme::default();
+        let color = |key: &str, value: f64| threshold_color(key, value, &settings, &theme);
+        // Percentage loads still use the load thresholds (60/85).
+        assert_eq!(color("cpu.load", 50.0), theme.text_color());
+        assert_eq!(color("cpu.load", 70.0), theme.warn_color());
+        assert_eq!(color("mem.load", 90.0), theme.crit_color());
+        assert_eq!(color("disk.activity", 90.0), theme.crit_color());
+        // Temperatures use the temperature thresholds (65/80 °C).
+        assert_eq!(color("cpu.temp", 70.0), theme.warn_color());
+        assert_eq!(color("gpu.temp", 85.0), theme.crit_color());
+        // Non-percentage units must not fall through to the load
+        // thresholds: these ordinary readings used to render red.
+        for (key, value) in [
+            ("cpu.clock", 4200.0),
+            ("gpu.clock", 2500.0),
+            ("cpu.power", 125.0),
+            ("gpu.power", 320.0),
+            ("cpu.fan", 2000.0),
+            ("case.fan", 1200.0),
+            ("fps", 144.0),
+            ("mem.used", 16.0 * 1024.0 * 1024.0 * 1024.0),
+            ("battery.power", -45.0),
+            ("plugin.example.value", 999.0),
+        ] {
+            assert_eq!(color(key, value), theme.text_color(), "{key}");
+        }
+    }
+
+    #[test]
+    fn battery_charge_alarms_when_low_not_when_full() {
+        let settings = Settings::default();
+        let theme = Theme::default();
+        let color = |value: f64| threshold_color("battery.percent", value, &settings, &theme);
+        assert_eq!(color(95.0), theme.text_color());
+        assert_eq!(color(50.0), theme.text_color());
+        assert_eq!(color(15.0), theme.warn_color());
+        assert_eq!(color(5.0), theme.crit_color());
+    }
 }

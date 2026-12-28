@@ -16,7 +16,9 @@ pub struct Collector {
     last: Instant,
     prev_disk: HashMap<String, (u64, u64)>,
     prev_network: HashMap<String, (u64, u64)>,
-    prev_process_disk: HashMap<String, (u64, u64)>,
+    /// Per-process disk counter baselines keyed by (pid, start_time);
+    /// pruned to live processes every sample (see `prune_stale`).
+    prev_process_disk: HashMap<(u32, u64), (u64, u64)>,
     warnings: Vec<String>,
 }
 impl Default for Collector {
@@ -77,7 +79,8 @@ impl Collector {
                     .with_cpu()
                     .with_memory()
                     .with_disk_usage()
-                    .with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+                    .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+                    .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
             );
             snap.cpu.brand = sys
                 .cpus()
@@ -100,13 +103,14 @@ impl Collector {
                 free_bytes: sys.free_memory(),
                 swap_total_bytes: sys.total_swap(),
                 swap_used_bytes: sys.used_swap(),
+                ..Default::default()
             };
             let mut processes: Vec<ProcessInfo> = sys
                 .processes()
                 .values()
                 .map(|p| {
                     let usage = p.disk_usage();
-                    let identity = format!("{}:{}", p.pid().as_u32(), p.start_time());
+                    let identity = (p.pid().as_u32(), p.start_time());
                     let prev = self
                         .prev_process_disk
                         .get(&identity)
@@ -121,6 +125,7 @@ impl Collector {
                         start_time: p.start_time(),
                         name: p.name().to_string_lossy().into_owned(),
                         exe: p.exe().map(|v| v.display().to_string()),
+                        command_line: crate::util::format_command_line(p.cmd()),
                         parent_pid: p.parent().map(|v| v.as_u32()),
                         cpu_percent: p.cpu_usage(),
                         memory_bytes: p.memory(),
@@ -137,6 +142,12 @@ impl Collector {
                 })
                 .collect();
             processes.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
+            // Drop baselines of exited processes: a (pid, start_time)
+            // identity never recurs, so keeping it only leaks one entry
+            // per short-lived process for the life of the monitor.
+            let live: std::collections::HashSet<(u32, u64)> =
+                processes.iter().map(|p| (p.pid, p.start_time)).collect();
+            prune_stale(&mut self.prev_process_disk, |key| live.contains(key));
             snap.processes = processes;
         }
         let disk_activity = self.disk_activity.poll();
@@ -184,16 +195,13 @@ impl Collector {
                     removable: disk.is_removable(),
                 });
             }
-            if !settings.preferred_disk.is_empty() {
-                snap.disks.sort_by_key(|d| {
-                    if d.mount_point == settings.preferred_disk || d.name == settings.preferred_disk
-                    {
-                        0
-                    } else {
-                        1
-                    }
-                });
-            }
+            // A removed volume's baseline must not survive: if it
+            // reappears later, differencing against the stale counters
+            // over one sample interval would report a false spike.
+            let current: std::collections::HashSet<&str> =
+                snap.disks.iter().map(|d| d.id.as_str()).collect();
+            prune_stale(&mut self.prev_disk, |key| current.contains(key.as_str()));
+            sort_disks(&mut snap.disks, &settings.preferred_disk);
         }
         if let Some(networks) = &mut self.networks {
             networks.refresh(true);
@@ -226,19 +234,12 @@ impl Collector {
                         .or_else(|| network.transmit_link_speed()),
                 });
             }
-            snap.networks.sort_by(|a, b| {
-                let preferred = |n: &NetworkInfo| {
-                    if !settings.preferred_network.is_empty()
-                        && n.name == settings.preferred_network
-                    {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                };
-                (preferred(b) + b.download_bytes_per_sec + b.upload_bytes_per_sec)
-                    .total_cmp(&(preferred(a) + a.download_bytes_per_sec + a.upload_bytes_per_sec))
-            });
+            // Same stale-baseline spike guard as disks, for adapters
+            // that disappear (VPN, dock, USB tethering) and return.
+            let current: std::collections::HashSet<&str> =
+                snap.networks.iter().map(|n| n.name.as_str()).collect();
+            prune_stale(&mut self.prev_network, |key| current.contains(key.as_str()));
+            sort_networks(&mut snap.networks, &settings.preferred_network);
         }
         if let Some(gpus) = &mut self.gpus {
             gpus.refresh(true);
@@ -315,6 +316,19 @@ impl Collector {
             apply_bridge_sensor(&mut snap, &sensor);
             snap.sensors.push(sensor);
         }
+        let counts = platform::system_counts();
+        // Windows reports the authoritative total; elsewhere fall back
+        // to the enumerated process list (labelled via the source).
+        snap.process_count = counts.process_count.or_else(|| {
+            u32::try_from(snap.processes.len())
+                .ok()
+                .filter(|value| *value > 0)
+        });
+        snap.thread_count = counts.thread_count;
+        snap.handle_count = counts.handle_count;
+        snap.memory.committed_bytes = counts.committed_bytes;
+        snap.memory.commit_limit_bytes = counts.commit_limit_bytes;
+        snap.system_counts_source = counts.source.into();
         snap.battery = platform::battery();
         snap.fps = self
             .presentmon
@@ -322,7 +336,10 @@ impl Collector {
         add_derived_sensors(&mut snap);
         snap
     }
-    pub fn kill_process(&mut self, pid: u32, start_time: u64) -> Result<(), String> {
+    /// PID + start-time identity check shared by every process action, so
+    /// a reused PID is never retargeted. `refusal` completes the error
+    /// message ("PID was reused; refusing to …").
+    fn verify_process(&mut self, pid: u32, start_time: u64, refusal: &str) -> Result<(), String> {
         let Some(sys) = &mut self.system else {
             return Err("process collector unavailable".into());
         };
@@ -335,13 +352,107 @@ impl Collector {
             .process(sysinfo::Pid::from_u32(pid))
             .ok_or("process no longer exists")?;
         if process.start_time() != start_time {
-            return Err("PID was reused; refusing to end a different process".into());
+            return Err(format!("PID was reused; refusing to {refusal}"));
         }
+        Ok(())
+    }
+    pub fn kill_process(&mut self, pid: u32, start_time: u64) -> Result<(), String> {
+        self.verify_process(pid, start_time, "end a different process")?;
+        let Some(sys) = &mut self.system else {
+            return Err("process collector unavailable".into());
+        };
+        let process = sys
+            .process(sysinfo::Pid::from_u32(pid))
+            .ok_or("process no longer exists")?;
         if process.kill() {
             Ok(())
         } else {
             Err("failed to end process (permission denied or already exited)".into())
         }
+    }
+    /// End a process and every descendant, deepest first so children are
+    /// not reparented (or respawned) before they are reached. The root
+    /// gets the same PID + start-time identity check as ending a single
+    /// process, and each descendant is re-checked against the snapshot
+    /// it was discovered in before it is ended. ResourcesMonitor itself
+    /// is never ended as a side effect of being inside the tree.
+    /// Returns how many processes were ended; partial failures name the
+    /// PIDs that could not be ended.
+    pub fn kill_process_tree(&mut self, pid: u32, start_time: u64) -> Result<usize, String> {
+        if pid <= 4 {
+            return Err("cannot end the process tree of a system process".into());
+        }
+        self.verify_process(pid, start_time, "end a different process tree")?;
+        let Some(sys) = &mut self.system else {
+            return Err("process collector unavailable".into());
+        };
+        let index: Vec<(u32, Option<u32>, u64)> = sys
+            .processes()
+            .values()
+            .map(|p| {
+                (
+                    p.pid().as_u32(),
+                    p.parent().map(|v| v.as_u32()),
+                    p.start_time(),
+                )
+            })
+            .collect();
+        let order = process_tree_order(pid, &index);
+        if order.is_empty() {
+            return Err("process no longer exists".into());
+        }
+        let own_pid = std::process::id();
+        let mut ended = 0usize;
+        let mut failed: Vec<u32> = Vec::new();
+        for (target, target_start) in &order {
+            if *target == own_pid && *target != pid {
+                continue;
+            }
+            let killed = sys
+                .process(sysinfo::Pid::from_u32(*target))
+                .filter(|p| p.start_time() == *target_start)
+                .is_some_and(|p| p.kill());
+            if killed {
+                ended += 1;
+            } else {
+                failed.push(*target);
+            }
+        }
+        if failed.is_empty() {
+            Ok(ended)
+        } else {
+            Err(format!(
+                "ended {ended} of {} processes in the tree; failed PID(s): {} (permission denied or already exited)",
+                order.len(),
+                failed
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        }
+    }
+    /// Change a process's priority class with the same PID + start-time
+    /// identity check as ending it, so a reused PID is never retargeted.
+    pub fn set_process_priority(
+        &mut self,
+        pid: u32,
+        start_time: u64,
+        priority: ProcessPriority,
+    ) -> Result<(), String> {
+        self.verify_process(pid, start_time, "change a different process")?;
+        platform::set_process_priority(pid, priority)
+    }
+    /// Change a process's CPU affinity mask with the same PID + start-time
+    /// identity check as ending it, so a reused PID is never retargeted.
+    pub fn set_process_affinity(
+        &mut self,
+        pid: u32,
+        start_time: u64,
+        mask: u64,
+    ) -> Result<(), String> {
+        self.verify_process(pid, start_time, "change a different process")?;
+        platform::set_process_affinity(pid, mask)
     }
 }
 fn apply_bridge_sensor(snap: &mut Snapshot, sensor: &SensorReading) {
@@ -507,11 +618,314 @@ fn add_derived_sensors(snap: &mut Snapshot) {
         &snap.battery.source,
     );
     add(
+        "battery.health",
+        "Battery Health",
+        "battery",
+        snap.battery.health_percent.map(|v| v as f64),
+        "%",
+        &snap.battery.source,
+    );
+    add(
+        "battery.cycles",
+        "Battery Cycles",
+        "battery",
+        snap.battery.cycle_count.map(|v| v as f64),
+        "cycles",
+        &snap.battery.source,
+    );
+    add(
+        "battery.voltage",
+        "Battery Voltage",
+        "battery",
+        snap.battery.voltage_v.map(|v| v as f64),
+        "V",
+        &snap.battery.source,
+    );
+    add(
+        "battery.current",
+        "Battery Current",
+        "battery",
+        snap.battery.current_a.map(|v| v as f64),
+        "A",
+        &snap.battery.source,
+    );
+    add(
+        "mem.committed",
+        "Committed Memory",
+        "memory",
+        snap.memory.committed_bytes.map(|v| v as f64),
+        "bytes",
+        &snap.system_counts_source,
+    );
+    add(
+        "sys.processes",
+        "Processes",
+        "system",
+        snap.process_count.map(|v| v as f64),
+        "processes",
+        &snap.system_counts_source,
+    );
+    add(
+        "sys.threads",
+        "Threads",
+        "system",
+        snap.thread_count.map(|v| v as f64),
+        "threads",
+        &snap.system_counts_source,
+    );
+    add(
+        "sys.handles",
+        "Handles",
+        "system",
+        snap.handle_count.map(|v| v as f64),
+        "handles",
+        &snap.system_counts_source,
+    );
+    add(
         "fps",
         "FPS",
         "fps",
-        snap.fps.fps.map(|v| v as f64),
+        snap.fps
+            .available
+            .then_some(snap.fps.fps)
+            .flatten()
+            .map(|v| v as f64),
         "FPS",
         &snap.fps.source,
     );
+}
+
+/// Order disks so the primary disk (`Snapshot::primary_disk`, the head
+/// of the list) is the user's preferred disk when one is set and
+/// present, otherwise the largest volume. The previous code sorted the
+/// preferred disk first but `primary_disk` then re-picked by capacity,
+/// so the setting changed only the list order, never the headline
+/// read/write/activity metrics, alerts or history.
+fn sort_disks(disks: &mut [DiskInfo], preferred: &str) {
+    let is_preferred =
+        |d: &DiskInfo| !preferred.is_empty() && (d.mount_point == preferred || d.name == preferred);
+    disks.sort_by(|a, b| {
+        is_preferred(b)
+            .cmp(&is_preferred(a))
+            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
+}
+
+/// Order adapters so the primary network is the user's preferred
+/// adapter when one is set and present, otherwise the busiest. The
+/// previous code added a flat 1.0 B/s bonus for the preferred adapter
+/// and `primary_network` re-picked by throughput, so the setting had
+/// no effect at all and the headline rate hopped between adapters
+/// (VPN vs Wi-Fi vs Ethernet) from sample to sample.
+fn sort_networks(networks: &mut [NetworkInfo], preferred: &str) {
+    let is_preferred = |n: &NetworkInfo| !preferred.is_empty() && n.name == preferred;
+    networks.sort_by(|a, b| {
+        is_preferred(b)
+            .cmp(&is_preferred(a))
+            .then_with(|| {
+                (b.download_bytes_per_sec + b.upload_bytes_per_sec)
+                    .total_cmp(&(a.download_bytes_per_sec + a.upload_bytes_per_sec))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Keep only the counter baselines whose key is still present in the
+/// current sample. Baselines are differenced over the elapsed time
+/// since the previous sample, so a stale entry is wrong twice over: it
+/// is never read again while its owner is gone (unbounded growth over
+/// weeks of uptime), and if the owner returns, the accumulated delta
+/// divided by one interval reads as a throughput spike. A pruned
+/// owner simply restarts from a fresh baseline (rate 0 for one
+/// sample), exactly like the first sample after launch.
+fn prune_stale<K, V>(map: &mut HashMap<K, V>, mut is_current: impl FnMut(&K) -> bool) {
+    map.retain(|key, _| is_current(key));
+}
+
+/// Kill order for a process tree: descendants deepest-first, root last,
+/// as `(pid, start_time)` pairs. `processes` is `(pid, parent_pid,
+/// start_time)` for every known process.
+///
+/// A child that started before its supposed parent is not adopted: that
+/// is the signature of a reused parent PID whose original children were
+/// orphaned, and ending them would hit processes the user never picked.
+/// One second of slack covers start-time granularity. Cycles in the
+/// parent links (corrupt or racing snapshots) terminate via the visited
+/// set instead of looping.
+pub(crate) fn process_tree_order(
+    root: u32,
+    processes: &[(u32, Option<u32>, u64)],
+) -> Vec<(u32, u64)> {
+    use std::collections::{HashMap, HashSet};
+    let starts: HashMap<u32, u64> = processes
+        .iter()
+        .map(|&(pid, _, start)| (pid, start))
+        .collect();
+    let Some(&root_start) = starts.get(&root) else {
+        return Vec::new();
+    };
+    let mut children: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
+    for &(pid, parent, start) in processes {
+        if pid == root {
+            continue;
+        }
+        if let Some(parent) = parent
+            && let Some(&parent_start) = starts.get(&parent)
+            && start + 1 >= parent_start
+        {
+            children.entry(parent).or_default().push((pid, start));
+        }
+    }
+    let mut order = Vec::new();
+    let mut visited: HashSet<u32> = HashSet::from([root]);
+    // Iterative post-order DFS: (pid, start, children_expanded).
+    let mut stack = vec![(root, root_start, false)];
+    while let Some((pid, start, expanded)) = stack.pop() {
+        if expanded {
+            order.push((pid, start));
+            continue;
+        }
+        stack.push((pid, start, true));
+        if let Some(kids) = children.get(&pid) {
+            for &(kid, kid_start) in kids {
+                if visited.insert(kid) {
+                    stack.push((kid, kid_start, false));
+                }
+            }
+        }
+    }
+    order
+}
+
+#[cfg(test)]
+mod process_tree_tests {
+    use super::{process_tree_order, prune_stale, sort_disks, sort_networks};
+    use crate::model::{DiskInfo, NetworkInfo, Snapshot};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn prune_stale_drops_exited_processes_keeps_live_ones() {
+        // (pid, start_time) baselines: 11 exited, 10 was reused by a
+        // new process with a later start time.
+        let mut baselines: HashMap<(u32, u64), (u64, u64)> =
+            HashMap::from([((10, 100), (1, 2)), ((11, 100), (3, 4))]);
+        let live: HashSet<(u32, u64)> = HashSet::from([(10, 500), (12, 500)]);
+        baselines.insert((10, 500), (5, 6));
+        prune_stale(&mut baselines, |key| live.contains(key));
+        assert_eq!(baselines, HashMap::from([((10, 500), (5, 6))]));
+    }
+
+    #[test]
+    fn prune_stale_drops_removed_disks_and_adapters() {
+        let mut baselines: HashMap<String, (u64, u64)> =
+            HashMap::from([("C:\\".to_string(), (1, 2)), ("E:\\".to_string(), (3, 4))]);
+        let current: HashSet<&str> = HashSet::from(["C:\\"]);
+        prune_stale(&mut baselines, |key| current.contains(key.as_str()));
+        assert_eq!(baselines, HashMap::from([("C:\\".to_string(), (1, 2))]));
+        // Nothing present: every baseline goes, next sample re-baselines.
+        prune_stale(&mut baselines, |_| false);
+        assert!(baselines.is_empty());
+    }
+
+    #[test]
+    fn preferred_disk_is_primary_even_when_smaller() {
+        let disk = |mount: &str, total: u64| DiskInfo {
+            mount_point: mount.into(),
+            total_bytes: total,
+            ..Default::default()
+        };
+        let mut disks = vec![disk("D:\\", 2_000), disk("C:\\", 500)];
+        // No preference: largest volume leads, as before.
+        sort_disks(&mut disks, "");
+        assert_eq!(disks[0].mount_point, "D:\\");
+        // A preferred disk leads even though it is smaller, and
+        // primary_disk (head of list) follows the setting.
+        sort_disks(&mut disks, "C:\\");
+        let snap = Snapshot {
+            disks,
+            ..Default::default()
+        };
+        assert_eq!(snap.primary_disk().unwrap().mount_point, "C:\\");
+        // A preference naming a missing disk falls back to largest.
+        let mut disks = vec![disk("C:\\", 500), disk("D:\\", 2_000)];
+        sort_disks(&mut disks, "Z:\\");
+        assert_eq!(disks[0].mount_point, "D:\\");
+    }
+
+    #[test]
+    fn preferred_network_is_primary_even_when_quieter() {
+        let net = |name: &str, down: f64| NetworkInfo {
+            name: name.into(),
+            download_bytes_per_sec: down,
+            ..Default::default()
+        };
+        let mut nets = vec![net("Wi-Fi", 10.0), net("VPN", 1_000_000.0)];
+        // No preference: busiest adapter leads, as before.
+        sort_networks(&mut nets, "");
+        assert_eq!(nets[0].name, "VPN");
+        // The preferred adapter leads despite being far quieter —
+        // the old 1.0 B/s bonus could never achieve this — so the
+        // headline rate stays pinned instead of hopping adapters.
+        sort_networks(&mut nets, "Wi-Fi");
+        let snap = Snapshot {
+            networks: nets,
+            ..Default::default()
+        };
+        assert_eq!(snap.primary_network().unwrap().name, "Wi-Fi");
+        assert_eq!(snap.metric_value("net.down"), Some(10.0));
+        // Equal throughput (both idle) orders deterministically by name.
+        let mut nets = vec![net("b", 0.0), net("a", 0.0)];
+        sort_networks(&mut nets, "");
+        assert_eq!(nets[0].name, "a");
+    }
+
+    #[test]
+    fn deepest_first_root_last() {
+        // 10 -> 11 -> 12, 10 -> 13; 99 unrelated.
+        let processes = [
+            (10, Some(1), 100),
+            (11, Some(10), 101),
+            (12, Some(11), 102),
+            (13, Some(10), 103),
+            (99, Some(1), 100),
+        ];
+        let order = process_tree_order(10, &processes);
+        let pids: Vec<u32> = order.iter().map(|&(pid, _)| pid).collect();
+        assert_eq!(pids.len(), 4);
+        assert_eq!(pids.last(), Some(&10));
+        assert!(pids.iter().position(|&p| p == 12) < pids.iter().position(|&p| p == 11));
+        assert!(!pids.contains(&99));
+        // Start times travel with the PIDs for the identity re-check.
+        assert!(order.contains(&(12, 102)));
+    }
+
+    #[test]
+    fn orphan_of_reused_parent_pid_is_not_adopted() {
+        // Root 10 started at 500; 11 claims parent 10 but started long
+        // before it, so it belonged to the previous owner of PID 10.
+        // 12 started with the root and is a real child.
+        let processes = [
+            (10, Some(1), 500),
+            (11, Some(10), 100),
+            (12, Some(10), 500),
+            (13, Some(11), 101),
+        ];
+        let pids: Vec<u32> = process_tree_order(10, &processes)
+            .iter()
+            .map(|&(pid, _)| pid)
+            .collect();
+        assert_eq!(pids, vec![12, 10]);
+    }
+
+    #[test]
+    fn parent_cycle_terminates_and_missing_root_is_empty() {
+        let processes = [(10, Some(11), 100), (11, Some(10), 100)];
+        let pids: Vec<u32> = process_tree_order(10, &processes)
+            .iter()
+            .map(|&(pid, _)| pid)
+            .collect();
+        assert_eq!(pids, vec![11, 10]);
+        assert!(process_tree_order(42, &processes).is_empty());
+    }
 }

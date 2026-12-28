@@ -15,11 +15,13 @@ extensions that never execute arbitrary code**.
 - **Core metrics** — total and per-core CPU usage and frequency; memory and swap;
   disk capacity and read/write throughput; network up/down rates and cumulative
   traffic; GPU utilisation and VRAM where the driver exposes them.
-- **Process attribution** — sort by CPU / memory / disk, search by name/PID, inspect PID, runtime and exe path (hover); ending a process asks for confirmation and validates PID + start time.
+- **Process attribution** — sort by CPU / memory / disk, search by name/PID, inspect PID, runtime and exe path (hover); the row context menu copies PID/path/command line, opens the file location and sets priority (Idle–High, current class highlighted; Realtime is shown when set elsewhere but never offered) and CPU affinity (per-core checkboxes or all cores; the last core cannot be unchecked); ending a process or its whole tree asks for confirmation (the tree variant states the descendant count, ends descendants first, and never adopts orphans left by a reused parent PID), and ending, priority and affinity changes all validate PID + start time.
 - **Four surfaces** — vertical panel, horizontal strip, always-on-top taskbar strip positioned above/over the taskbar, and full dashboard; always-on-top, drag, opacity, scale, click-through, edge auto-hide, position memory, three-colour thresholds and smoothing. The taskbar strip is not a Shell child-window embed.
 - **History and events** — 7-day samples, trend charts, replay slider, CSV export and daily traffic; anomaly detection, sustained/spike rules, cooldowns, event timeline and likely-contributor hints.
-- **Themes** — declarative JSON themes; 4 original built-ins in `assets/themes/`,
-  switchable at runtime.
+- **Appearance** — minimal flat design: neutral surfaces, one accent colour,
+  hairline dividers, generous whitespace. Built-in Minimal System (follows the
+  OS light/dark setting, default) / Minimal Light / Minimal Dark, with a
+  customisable accent colour in Settings.
 - **Localisation** — JSON language packs: Simplified Chinese, Traditional Chinese,
   English, Japanese, Korean, German, French, Spanish and Russian (`assets/lang/`).
 - **Declarative plugins** — JSON describes *what to fetch, which fields to extract,
@@ -75,9 +77,10 @@ cargo clippy --all-targets -- -D warnings
 
 ## Configuration
 
-- **Themes** — drop a theme JSON into `assets/themes/` (or `themes/` in the user
-  config directory) and pick it in Settings. Any built-in theme documents the
-  format; missing fields fall back to defaults instead of crashing.
+- **Themes** — pick Minimal System / Light / Dark and an accent colour in
+  Settings. Legacy theme JSON files in `assets/themes/` (or `themes/` in the
+  user config directory) still load, but are mapped onto the minimal design:
+  only the name, light/dark character and accent colour are kept.
 - **Languages** — `assets/lang/<locale>.json`. Missing keys fall back to English,
   then to the key name itself, so untranslated strings are easy to spot.
 - **Plugins** — drop a declarative plugin JSON into `assets/plugins/` and restart or

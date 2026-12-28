@@ -23,75 +23,78 @@ pub struct Theme {
 }
 impl Default for Theme {
     fn default() -> Self {
-        Self::midnight()
+        Self::minimal_light()
     }
 }
 impl Theme {
-    pub fn midnight() -> Self {
+    /// Minimal light: clean neutral surfaces, one restrained accent.
+    pub fn minimal_light() -> Self {
         Self {
-            name: "Midnight Glass".into(),
-            background: "#111827E6".into(),
-            panel: "#1F2937CC".into(),
-            text: "#F9FAFB".into(),
-            muted: "#9CA3AF".into(),
-            accent: "#38BDF8".into(),
-            safe: "#22C55E".into(),
-            warn: "#F59E0B".into(),
-            crit: "#EF4444".into(),
-            bar_background: "#374151".into(),
-            corner_radius: 12.0,
-            row_height: 34.0,
+            name: "Minimal Light".into(),
+            background: "#FAFAFA".into(),
+            panel: "#F0F0F0".into(),
+            text: "#1A1A1A".into(),
+            muted: "#8A8A8A".into(),
+            accent: "#3B82C4".into(),
+            safe: "#3E9B6B".into(),
+            warn: "#D97706".into(),
+            crit: "#DC2626".into(),
+            bar_background: "#E4E4E4".into(),
+            corner_radius: 6.0,
+            row_height: 28.0,
             spacing: 8.0,
             font_size: 13.0,
-            title_size: 17.0,
+            title_size: 15.0,
+        }
+    }
+    /// Minimal dark: same rhythm, neutral dark surfaces.
+    pub fn minimal_dark() -> Self {
+        Self {
+            name: "Minimal Dark".into(),
+            background: "#161616".into(),
+            panel: "#1F1F1F".into(),
+            text: "#EDEDED".into(),
+            muted: "#8F8F8F".into(),
+            accent: "#5EA3D8".into(),
+            safe: "#4CAF7D".into(),
+            warn: "#E0A13E".into(),
+            crit: "#E5534B".into(),
+            bar_background: "#2C2C2C".into(),
+            ..Self::minimal_light()
+        }
+    }
+    /// Placeholder resolved per-frame against the OS theme in the app.
+    pub fn minimal_system() -> Self {
+        Self {
+            name: "Minimal System".into(),
+            ..Self::minimal_light()
         }
     }
     pub fn builtins() -> Vec<Self> {
         vec![
-            Self::midnight(),
-            Self {
-                name: "Arctic Light".into(),
-                background: "#F8FAFCF2".into(),
-                panel: "#FFFFFFE6".into(),
-                text: "#0F172A".into(),
-                muted: "#64748B".into(),
-                accent: "#0284C7".into(),
-                safe: "#16A34A".into(),
-                warn: "#D97706".into(),
-                crit: "#DC2626".into(),
-                bar_background: "#E2E8F0".into(),
-                ..Self::midnight()
-            },
-            Self {
-                name: "Terminal Green".into(),
-                background: "#020617F0".into(),
-                panel: "#052E16CC".into(),
-                text: "#BBF7D0".into(),
-                muted: "#4ADE80".into(),
-                accent: "#22C55E".into(),
-                safe: "#22C55E".into(),
-                warn: "#EAB308".into(),
-                crit: "#F87171".into(),
-                bar_background: "#14532D".into(),
-                corner_radius: 4.0,
-                ..Self::midnight()
-            },
-            Self {
-                name: "Sunset Compact".into(),
-                background: "#2A1230E8".into(),
-                panel: "#431407CC".into(),
-                text: "#FFF7ED".into(),
-                muted: "#FDBA74".into(),
-                accent: "#FB7185".into(),
-                safe: "#34D399".into(),
-                warn: "#FBBF24".into(),
-                crit: "#F43F5E".into(),
-                bar_background: "#7C2D12".into(),
-                corner_radius: 16.0,
-                row_height: 30.0,
-                ..Self::midnight()
-            },
+            Self::minimal_system(),
+            Self::minimal_light(),
+            Self::minimal_dark(),
         ]
+    }
+    /// Map any legacy/custom theme onto the minimal design: keep its name,
+    /// its light/dark character and its accent colour; everything else
+    /// becomes the neutral minimal palette so old gaudy themes cannot
+    /// break the new look.
+    pub fn minimalized(&self) -> Self {
+        let bg = parse_color(&self.background);
+        let luminance =
+            (0.2126 * bg.r() as f32 + 0.7152 * bg.g() as f32 + 0.0722 * bg.b() as f32) / 255.0;
+        let mut theme = if luminance < 0.5 {
+            Self::minimal_dark()
+        } else {
+            Self::minimal_light()
+        };
+        theme.name = self.name.clone();
+        if self.accent.starts_with('#') {
+            theme.accent = self.accent.clone();
+        }
+        theme
     }
     pub fn load_dir(dir: &Path) -> Vec<Self> {
         let mut themes = Self::builtins();
@@ -102,6 +105,7 @@ impl Theme {
                     && let Ok(text) = std::fs::read_to_string(&path)
                     && let Some(theme) = Self::from_json(&text)
                 {
+                    let theme = theme.minimalized();
                     if let Some(existing) = themes.iter_mut().find(|t| t.name == theme.name) {
                         *existing = theme;
                     } else {
@@ -138,7 +142,7 @@ impl Theme {
             }
             cur.as_f64().map(|n| n as f32).unwrap_or(fallback)
         };
-        let mut theme = Self::midnight();
+        let mut theme = Self::minimal_light();
         theme.name = get(&["name"])?;
         theme.background = get(&["colors", "background"]).unwrap_or(theme.background);
         theme.panel = get(&["colors", "surface"]).unwrap_or(theme.panel);
@@ -195,17 +199,32 @@ impl Theme {
         parse_color(&self.bar_background)
     }
 }
+/// Parse a `#RRGGBB` / `#RRGGBBAA` colour (CSS `#RGB` / `#RGBA`
+/// shorthand also accepted). Anything else falls back to white.
+///
+/// The previous implementation sliced the string at fixed byte
+/// offsets, so a malformed colour whose byte length happened to be
+/// 6 or 8 but contained a multi-byte character (e.g. an accent
+/// typed or hand-edited as `#aéabc`) panicked on a non-char-boundary
+/// slice — every frame, since the accent is parsed while drawing.
+/// Non-hex digits also silently became 0, turning a typo'd accent
+/// black instead of falling back. Validate the whole string first;
+/// only then is byte slicing safe (all-ASCII hex).
 pub fn parse_color(value: &str) -> Color32 {
-    let hex = value.trim().trim_start_matches('#');
-    let parse = |s: &str| u8::from_str_radix(s, 16).unwrap_or(0);
+    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Color32::WHITE;
+    }
+    let pair = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0);
+    let nibble = |i: usize| {
+        let v = (hex.as_bytes()[i] as char).to_digit(16).unwrap_or(0) as u8;
+        v * 17
+    };
     match hex.len() {
-        6 => Color32::from_rgb(parse(&hex[0..2]), parse(&hex[2..4]), parse(&hex[4..6])),
-        8 => Color32::from_rgba_unmultiplied(
-            parse(&hex[0..2]),
-            parse(&hex[2..4]),
-            parse(&hex[4..6]),
-            parse(&hex[6..8]),
-        ),
+        3 => Color32::from_rgb(nibble(0), nibble(1), nibble(2)),
+        4 => Color32::from_rgba_unmultiplied(nibble(0), nibble(1), nibble(2), nibble(3)),
+        6 => Color32::from_rgb(pair(0), pair(2), pair(4)),
+        8 => Color32::from_rgba_unmultiplied(pair(0), pair(2), pair(4), pair(6)),
         _ => Color32::WHITE,
     }
 }
@@ -216,8 +235,34 @@ pub fn color_to_hex(c: Color32) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn malformed_colors_fall_back_instead_of_panicking() {
+        // Byte length 6 with a multi-byte char: fixed-offset slicing
+        // used to panic on a non-char-boundary.
+        assert_eq!(parse_color("#aéabc"), Color32::WHITE);
+        assert_eq!(parse_color("#éééé"), Color32::WHITE);
+        // Non-hex digits used to become 0 (a typo'd accent turned
+        // black); the whole colour now falls back.
+        assert_eq!(parse_color("#GGGGGG"), Color32::WHITE);
+        assert_eq!(parse_color("#12x456"), Color32::WHITE);
+        assert_eq!(parse_color(""), Color32::WHITE);
+        assert_eq!(parse_color("#12345"), Color32::WHITE);
+        // Valid forms keep parsing, shorthand included.
+        assert_eq!(parse_color("#112233"), Color32::from_rgb(0x11, 0x22, 0x33));
+        assert_eq!(parse_color("112233"), Color32::from_rgb(0x11, 0x22, 0x33));
+        assert_eq!(parse_color("#abc"), Color32::from_rgb(0xAA, 0xBB, 0xCC));
+        assert_eq!(parse_color("#abcd").a(), 0xDD);
+    }
+    #[test]
     fn color_parse() {
         assert_eq!(parse_color("#11223344").a(), 0x44);
-        assert_eq!(Theme::builtins().len(), 4);
+        assert_eq!(Theme::builtins().len(), 3);
+        // Legacy themes keep name + accent but adopt the minimal palette.
+        let legacy =
+            Theme::from_json(r##"{"name":"Old","background":"#2A1230","accent":"#FB7185"}"##)
+                .unwrap()
+                .minimalized();
+        assert_eq!(legacy.name, "Old");
+        assert_eq!(legacy.accent, "#FB7185");
+        assert_eq!(legacy.background, Theme::minimal_dark().background);
     }
 }

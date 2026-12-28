@@ -1,1 +1,58 @@
-{"appearance":"dark","author":"ResourcesMonitor contributors","chart":{"fillOpacity":0.22,"gridColor":"#3D2A55","gridLines":4,"lineWidthPx":2.5,"smooth":true},"colors":{"accent":"#FF9E5E","accentSecondary":"#FFC65C","background":"#1D1428","border":"#4B3466","cpu":"#FF9E5E","danger":"#FF6B6B","disk":"#82AAFF","gpu":"#C792EA","memory":"#FFC65C","networkDown":"#8BD17C","networkUp":"#FF7EB6","success":"#8BD17C","surface":"#2A1D3A","surfaceElevated":"#36254A","temperature":"#FF6B6B","textMuted":"#A58BB8","textPrimary":"#FFF4E5","textSecondary":"#DCC7E8","warning":"#FFC65C"},"description":"Original warm theme: dawn gradient hues on a deep plum background.","effects":{"animations":true,"blurBackground":true,"shadow":true,"shadowColor":"#120A1E80"},"id":"solar-dawn","layout":{"borderWidthPx":1,"cornerRadiusPx":16,"density":"comfortable","gapPx":12,"paddingPx":16,"panelOpacity":0.93},"name":"Solar Dawn","typography":{"baseSizePx":13,"fontFamily":"Segoe UI","labelSizePx":11,"monoFontFamily":"Cascadia Mono","titleSizePx":15,"valueSizePx":20},"version":"1.0.0"}
+{
+  "appearance": "light",
+  "author": "ResourcesMonitor contributors",
+  "chart": {
+    "fillOpacity": 0.0,
+    "gridColor": "#3D2A55",
+    "gridLines": 3,
+    "lineWidthPx": 1.5,
+    "smooth": true
+  },
+  "colors": {
+    "accent": "#D97706",
+    "accentSecondary": "#D97706",
+    "background": "#FAFAFA",
+    "border": "#E4E4E4",
+    "cpu": "#FF9E5E",
+    "danger": "#FF6B6B",
+    "disk": "#82AAFF",
+    "gpu": "#C792EA",
+    "memory": "#FFC65C",
+    "networkDown": "#8BD17C",
+    "networkUp": "#FF7EB6",
+    "success": "#8BD17C",
+    "surface": "#F0F0F0",
+    "surfaceElevated": "#F0F0F0",
+    "temperature": "#FF6B6B",
+    "textMuted": "#8A8A8A",
+    "textPrimary": "#1A1A1A",
+    "textSecondary": "#8A8A8A",
+    "warning": "#FFC65C"
+  },
+  "description": "Minimal neutral theme; only the accent colour differs.",
+  "effects": {
+    "animations": false,
+    "blurBackground": false,
+    "shadow": false,
+    "shadowColor": "#120A1E80"
+  },
+  "id": "solar-dawn",
+  "layout": {
+    "borderWidthPx": 1,
+    "cornerRadiusPx": 6,
+    "density": "comfortable",
+    "gapPx": 8,
+    "paddingPx": 16,
+    "panelOpacity": 0.93
+  },
+  "name": "Solar Dawn",
+  "typography": {
+    "baseSizePx": 13,
+    "fontFamily": "Segoe UI",
+    "labelSizePx": 11,
+    "monoFontFamily": "Cascadia Mono",
+    "titleSizePx": 15,
+    "valueSizePx": 20
+  },
+  "version": "1.0.0"
+}

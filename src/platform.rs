@@ -1,4 +1,4 @@
-use crate::model::{BatteryInfo, Confidence, FpsInfo, GpuInfo, SensorReading};
+use crate::model::{BatteryInfo, Confidence, FpsInfo, GpuInfo, ProcessPriority, SensorReading};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -9,6 +9,141 @@ pub fn local_ip() -> Option<String> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
     socket.local_addr().ok().map(|a| a.ip().to_string())
+}
+
+/// System-wide process/thread/handle totals plus the commit charge.
+/// Every field is optional: a platform that cannot report a value
+/// leaves it `None` (unavailable) instead of estimating it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemCounts {
+    pub process_count: Option<u32>,
+    pub thread_count: Option<u32>,
+    pub handle_count: Option<u32>,
+    pub committed_bytes: Option<u64>,
+    pub commit_limit_bytes: Option<u64>,
+    pub source: &'static str,
+}
+
+/// Normalize raw `PERFORMANCE_INFORMATION` values. Commit figures are
+/// in pages, so they are scaled by the reported page size; a zero page
+/// size or an overflowing product stays unavailable. Zero counts are
+/// not plausible on a running system and also stay unavailable.
+pub fn system_counts_from_raw(
+    process_count: u32,
+    thread_count: u32,
+    handle_count: u32,
+    commit_total_pages: usize,
+    commit_limit_pages: usize,
+    page_size: usize,
+) -> SystemCounts {
+    let pages_to_bytes = |pages: usize| -> Option<u64> {
+        if pages == 0 || page_size == 0 {
+            None
+        } else {
+            (pages as u64).checked_mul(page_size as u64)
+        }
+    };
+    let count = |value: u32| (value > 0).then_some(value);
+    SystemCounts {
+        process_count: count(process_count),
+        thread_count: count(thread_count),
+        handle_count: count(handle_count),
+        committed_bytes: pages_to_bytes(commit_total_pages),
+        commit_limit_bytes: pages_to_bytes(commit_limit_pages),
+        source: "GetPerformanceInfo",
+    }
+}
+
+/// Total thread count from `/proc/loadavg`: the fourth field is
+/// `running/total` scheduling entities.
+pub fn parse_loadavg_thread_count(loadavg: &str) -> Option<u32> {
+    let field = loadavg.split_whitespace().nth(3)?;
+    let total: u32 = field.split('/').nth(1)?.parse().ok()?;
+    (total > 0).then_some(total)
+}
+
+/// Allocated file handles from `/proc/sys/fs/file-nr` (first field).
+/// This counts open file descriptions system-wide, which is the Linux
+/// analogue of — not identical to — the Windows handle total; the
+/// source label says so.
+pub fn parse_file_nr_handle_count(file_nr: &str) -> Option<u32> {
+    let allocated: u64 = file_nr.split_whitespace().next()?.parse().ok()?;
+    u32::try_from(allocated).ok().filter(|v| *v > 0)
+}
+
+/// `(Committed_AS, CommitLimit)` from `/proc/meminfo`, converted from
+/// kibibytes to bytes. Either value may be missing independently.
+pub fn parse_meminfo_commit(meminfo: &str) -> (Option<u64>, Option<u64>) {
+    let mut committed = None;
+    let mut limit = None;
+    for line in meminfo.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let target = match key {
+            "Committed_AS" => &mut committed,
+            "CommitLimit" => &mut limit,
+            _ => continue,
+        };
+        if let Some(kib) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            *target = kib.checked_mul(1024).filter(|v| *v > 0);
+        }
+    }
+    (committed, limit)
+}
+
+#[cfg(windows)]
+pub fn system_counts() -> SystemCounts {
+    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a correctly sized, initialized struct and the
+    // size argument matches it; the call only writes into `info`.
+    let ok = unsafe { GetPerformanceInfo(&mut info, info.cb) }.is_ok();
+    if !ok {
+        return SystemCounts {
+            source: "GetPerformanceInfo (unavailable)",
+            ..Default::default()
+        };
+    }
+    system_counts_from_raw(
+        info.ProcessCount,
+        info.ThreadCount,
+        info.HandleCount,
+        info.CommitTotal,
+        info.CommitLimit,
+        info.PageSize,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn system_counts() -> SystemCounts {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let (committed_bytes, commit_limit_bytes) = parse_meminfo_commit(&read("/proc/meminfo"));
+    SystemCounts {
+        // The process total comes from the collector's sysinfo list;
+        // procfs has no single authoritative counter for it.
+        process_count: None,
+        thread_count: parse_loadavg_thread_count(&read("/proc/loadavg")),
+        handle_count: parse_file_nr_handle_count(&read("/proc/sys/fs/file-nr")),
+        committed_bytes,
+        commit_limit_bytes,
+        source: "procfs (loadavg/file-nr/meminfo)",
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn system_counts() -> SystemCounts {
+    SystemCounts {
+        source: "unavailable on this platform",
+        ..Default::default()
+    }
 }
 
 /// Convert a `SYSTEM_BATTERY_STATE.Rate` value to signed watts. The rate is
@@ -31,6 +166,112 @@ pub fn battery_percent_from_capacity(remaining_mwh: u32, max_mwh: u32) -> Option
         None
     } else {
         Some((remaining_mwh as f32 * 100.0 / max_mwh as f32).clamp(0.0, 100.0))
+    }
+}
+
+/// Battery health derived from designed/full-charged capacities.
+/// Capacities are only exposed as mWh when the source actually reports
+/// milliwatt-hours; relative or charge-based (mAh) capacities still yield a
+/// valid health ratio but must not be mislabeled.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BatteryHealth {
+    pub health_percent: Option<f32>,
+    pub designed_capacity_mwh: Option<u32>,
+    pub full_charged_capacity_mwh: Option<u32>,
+    pub cycle_count: Option<u32>,
+}
+
+impl BatteryHealth {
+    pub fn is_empty(&self) -> bool {
+        self.health_percent.is_none()
+            && self.designed_capacity_mwh.is_none()
+            && self.full_charged_capacity_mwh.is_none()
+            && self.cycle_count.is_none()
+    }
+}
+
+/// Normalize raw battery health values. Zero and `u32::MAX`
+/// (`BATTERY_UNKNOWN_CAPACITY`) mean "not reported" and stay unavailable.
+/// A cycle count of zero is likewise treated as unreported: many drivers
+/// return 0 when they do not track cycles, and showing "0 cycles" on a worn
+/// battery would be misleading. Health above 100% (full capacity exceeding
+/// the design rating on a new battery) is kept as reported.
+pub fn battery_health_from_raw(
+    designed_capacity: u32,
+    full_charged_capacity: u32,
+    cycle_count: u32,
+    capacities_are_mwh: bool,
+) -> BatteryHealth {
+    let valid = |v: u32| v != 0 && v != u32::MAX;
+    BatteryHealth {
+        health_percent: if valid(designed_capacity) && valid(full_charged_capacity) {
+            Some(full_charged_capacity as f32 * 100.0 / designed_capacity as f32)
+        } else {
+            None
+        },
+        designed_capacity_mwh: if capacities_are_mwh && valid(designed_capacity) {
+            Some(designed_capacity)
+        } else {
+            None
+        },
+        full_charged_capacity_mwh: if capacities_are_mwh && valid(full_charged_capacity) {
+            Some(full_charged_capacity)
+        } else {
+            None
+        },
+        cycle_count: if valid(cycle_count) {
+            Some(cycle_count)
+        } else {
+            None
+        },
+    }
+}
+
+/// Live electrical readings from `BATTERY_STATUS`
+/// (`IOCTL_BATTERY_QUERY_STATUS`). Current is not reported directly; it is
+/// derived as rate ÷ voltage, so it is only present when both inputs are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BatteryElectrical {
+    pub voltage_v: Option<f32>,
+    pub current_a: Option<f32>,
+    pub power_w: Option<f32>,
+}
+
+impl BatteryElectrical {
+    pub fn is_empty(&self) -> bool {
+        self.voltage_v.is_none() && self.current_a.is_none() && self.power_w.is_none()
+    }
+}
+
+/// Normalize raw `BATTERY_STATUS` values. Voltage is millivolts, with zero
+/// and `u32::MAX` (`BATTERY_UNKNOWN_VOLTAGE`) meaning "not reported". Rate
+/// is signed milliwatts (positive charging, negative discharging) only when
+/// the driver reports absolute capacity; with relative capacity it is in
+/// units per hour, so neither power nor the derived current
+/// (mW ÷ mV = A) may be computed from it. `i32::MIN`
+/// (`BATTERY_UNKNOWN_RATE`) likewise stays unavailable.
+pub fn battery_electrical_from_raw(
+    voltage_mv: u32,
+    rate: i32,
+    rate_is_milliwatts: bool,
+) -> BatteryElectrical {
+    let voltage_v = if voltage_mv == 0 || voltage_mv == u32::MAX {
+        None
+    } else {
+        Some(voltage_mv as f32 / 1000.0)
+    };
+    let power_w = if rate_is_milliwatts {
+        battery_rate_watts(rate)
+    } else {
+        None
+    };
+    BatteryElectrical {
+        voltage_v,
+        current_a: match (power_w, voltage_v) {
+            (Some(watts), Some(volts)) => Some(watts / volts),
+            _ => None,
+        },
+        power_w,
     }
 }
 
@@ -70,6 +311,10 @@ pub fn battery() -> BatteryInfo {
         power_w: None,
         voltage_v: None,
         current_a: None,
+        health_percent: None,
+        designed_capacity_mwh: None,
+        full_charged_capacity_mwh: None,
+        cycle_count: None,
         source: "GetSystemPowerStatus".into(),
     };
     if no_battery {
@@ -77,7 +322,7 @@ pub fn battery() -> BatteryInfo {
     }
     // GetSystemPowerStatus has no electrical readings; SystemBatteryState
     // adds the signed charge/discharge rate (mW) plus capacities. Voltage
-    // and current are still not exposed by either API and stay None.
+    // and current come from the battery device status IOCTL below.
     let mut state = SYSTEM_BATTERY_STATE::default();
     // SAFETY: state is a valid SYSTEM_BATTERY_STATE out-buffer and the
     // length matches its size; no input buffer is used for this level.
@@ -101,7 +346,363 @@ pub fn battery() -> BatteryInfo {
         }
         info.source = "GetSystemPowerStatus + CallNtPowerInformation(SystemBatteryState)".into();
     }
+    // Designed/full-charged capacity and cycle count only come from the
+    // battery device IOCTL; neither power-status API exposes them.
+    let health = battery_health_cached();
+    if !health.is_empty() {
+        info.health_percent = health.health_percent;
+        info.designed_capacity_mwh = health.designed_capacity_mwh;
+        info.full_charged_capacity_mwh = health.full_charged_capacity_mwh;
+        info.cycle_count = health.cycle_count;
+        info.source.push_str(" + IOCTL_BATTERY_QUERY_INFORMATION");
+    }
+    // Voltage (and current, derived as rate ÷ voltage) only come from
+    // IOCTL_BATTERY_QUERY_STATUS; its rate also backfills power when
+    // SystemBatteryState reported the unknown-rate sentinel.
+    let electrical = query_battery_electrical();
+    if !electrical.is_empty() {
+        info.voltage_v = electrical.voltage_v;
+        info.current_a = electrical.current_a;
+        if info.power_w.is_none() {
+            info.power_w = electrical.power_w;
+        }
+        info.source.push_str(" + IOCTL_BATTERY_QUERY_STATUS");
+    }
     info
+}
+
+/// Health values change slowly, while enumerating battery devices every
+/// collection tick would be wasteful; cache the IOCTL result for 5 minutes.
+#[cfg(windows)]
+fn battery_health_cached() -> BatteryHealth {
+    static CACHE: Mutex<Option<(Instant, BatteryHealth)>> = Mutex::new(None);
+    if let Ok(cache) = CACHE.lock()
+        && let Some((at, health)) = *cache
+        && at.elapsed() < Duration::from_secs(300)
+    {
+        return health;
+    }
+    let health = query_battery_health().unwrap_or_default();
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((Instant::now(), health));
+    }
+    health
+}
+
+/// Enumerate present battery device interface paths (NUL-terminated wide
+/// strings). Enumeration is comparatively expensive, so callers cache:
+/// health for minutes, the electrical query caches the working path.
+#[cfg(windows)]
+fn battery_device_paths() -> Vec<Vec<u16>> {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, GUID_DEVCLASS_BATTERY, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    };
+    use windows::core::PCWSTR;
+
+    // SAFETY: GUID_DEVCLASS_BATTERY is a valid class GUID; the returned set
+    // is destroyed on every path below.
+    let Ok(dev_info) = (unsafe {
+        SetupDiGetClassDevsW(
+            Some(&GUID_DEVCLASS_BATTERY),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    }) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for index in 0..16u32 {
+        let mut interface_data = SP_DEVICE_INTERFACE_DATA {
+            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: dev_info is a live device info set and interface_data is a
+        // valid out-buffer with cbSize set.
+        if unsafe {
+            SetupDiEnumDeviceInterfaces(
+                dev_info,
+                None,
+                &GUID_DEVCLASS_BATTERY,
+                index,
+                &mut interface_data,
+            )
+        }
+        .is_err()
+        {
+            break;
+        }
+        let mut required = 0u32;
+        // SAFETY: probing call with no detail buffer; required receives the
+        // needed size. The error return is expected here.
+        let _ = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &interface_data,
+                None,
+                0,
+                Some(&mut required),
+                None,
+            )
+        };
+        if required == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u8; required as usize];
+        let detail = buffer.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        // SAFETY: buffer holds `required` bytes as probed; cbSize must be the
+        // fixed struct size per the API contract, and the device path is
+        // copied out while buffer is alive.
+        unsafe {
+            (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        }
+        if unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &interface_data,
+                Some(detail),
+                required,
+                None,
+                None,
+            )
+        }
+        .is_err()
+        {
+            continue;
+        }
+        // SAFETY: DevicePath is a NUL-terminated wide string inside buffer;
+        // copy it (including the terminator) before buffer is dropped.
+        let mut path = Vec::new();
+        let mut ptr = unsafe { (*detail).DevicePath.as_ptr() };
+        for _ in 0..1024 {
+            let unit = unsafe { *ptr };
+            path.push(unit);
+            if unit == 0 {
+                break;
+            }
+            ptr = unsafe { ptr.add(1) };
+        }
+        if path.last() == Some(&0) && path.len() > 1 {
+            paths.push(path);
+        }
+    }
+    // SAFETY: dev_info came from SetupDiGetClassDevsW and is destroyed once.
+    let _ = unsafe { SetupDiDestroyDeviceInfoList(dev_info) };
+    paths
+}
+
+/// Query the first battery device that reports health data via
+/// `IOCTL_BATTERY_QUERY_INFORMATION` (`BatteryInformation` level).
+/// Any failure (no device, access denied, unsupported driver) degrades to
+/// `None` so health simply stays unavailable.
+#[cfg(windows)]
+fn query_battery_health() -> Option<BatteryHealth> {
+    for path in battery_device_paths() {
+        if let Some(health) = query_battery_device(windows::core::PCWSTR(path.as_ptr()))
+            && !health.is_empty()
+        {
+            return Some(health);
+        }
+    }
+    None
+}
+
+/// Open one battery device. Some drivers require write access for the
+/// queries; fall back to read-only so they still work where write is denied.
+#[cfg(windows)]
+fn open_battery_device(path: windows::core::PCWSTR) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let open = |access: u32| {
+        // SAFETY: path is a valid NUL-terminated device path from SetupDi.
+        unsafe {
+            CreateFileW(
+                path,
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .ok()
+    };
+    open(GENERIC_READ.0 | GENERIC_WRITE.0).or_else(|| open(GENERIC_READ.0))
+}
+
+/// Read the current battery tag, required by every other battery IOCTL.
+/// A zero tag means no battery is installed in the device.
+#[cfg(windows)]
+fn battery_device_tag(handle: windows::Win32::Foundation::HANDLE) -> Option<u32> {
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Power::IOCTL_BATTERY_QUERY_TAG;
+
+    let wait_ms = 0u32;
+    let mut tag = 0u32;
+    let mut returned = 0u32;
+    // SAFETY: handle is an open battery device; in/out buffers match the
+    // documented ULONG shapes for IOCTL_BATTERY_QUERY_TAG.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_BATTERY_QUERY_TAG,
+            Some(&wait_ms as *const u32 as *const core::ffi::c_void),
+            std::mem::size_of::<u32>() as u32,
+            Some(&mut tag as *mut u32 as *mut core::ffi::c_void),
+            std::mem::size_of::<u32>() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    (tag != 0).then_some(tag)
+}
+
+/// Read `BATTERY_INFORMATION` for an open device with a known tag.
+#[cfg(windows)]
+fn query_battery_information(
+    handle: windows::Win32::Foundation::HANDLE,
+    tag: u32,
+) -> Option<windows::Win32::System::Power::BATTERY_INFORMATION> {
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Power::{
+        BATTERY_INFORMATION, BATTERY_QUERY_INFORMATION, BatteryInformation,
+        IOCTL_BATTERY_QUERY_INFORMATION,
+    };
+
+    let query = BATTERY_QUERY_INFORMATION {
+        BatteryTag: tag,
+        InformationLevel: BatteryInformation,
+        AtRate: 0,
+    };
+    let mut info = BATTERY_INFORMATION::default();
+    let mut returned = 0u32;
+    // SAFETY: query/info are valid BATTERY_QUERY_INFORMATION /
+    // BATTERY_INFORMATION buffers with matching sizes.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_BATTERY_QUERY_INFORMATION,
+            Some(&query as *const BATTERY_QUERY_INFORMATION as *const core::ffi::c_void),
+            std::mem::size_of::<BATTERY_QUERY_INFORMATION>() as u32,
+            Some(&mut info as *mut BATTERY_INFORMATION as *mut core::ffi::c_void),
+            std::mem::size_of::<BATTERY_INFORMATION>() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    Some(info)
+}
+
+/// Open one battery device and read its health from `BATTERY_INFORMATION`.
+#[cfg(windows)]
+fn query_battery_device(path: windows::core::PCWSTR) -> Option<BatteryHealth> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Power::BATTERY_CAPACITY_RELATIVE;
+
+    let handle = open_battery_device(path)?;
+    let health = (|| {
+        let tag = battery_device_tag(handle)?;
+        let info = query_battery_information(handle, tag)?;
+        Some(battery_health_from_raw(
+            info.DesignedCapacity,
+            info.FullChargedCapacity,
+            info.CycleCount,
+            info.Capabilities & BATTERY_CAPACITY_RELATIVE == 0,
+        ))
+    })();
+    // SAFETY: handle came from a successful CreateFileW and is closed once.
+    let _ = unsafe { CloseHandle(handle) };
+    health
+}
+
+/// Live voltage/current via `IOCTL_BATTERY_QUERY_STATUS`. Unlike health,
+/// these change every tick, so the working device path is cached and only
+/// re-enumerated when querying it fails (battery removed/swapped, driver
+/// reset). Any failure degrades to empty: voltage/current stay unavailable.
+#[cfg(windows)]
+fn query_battery_electrical() -> BatteryElectrical {
+    static PATH_CACHE: Mutex<Option<Vec<u16>>> = Mutex::new(None);
+    let cached = PATH_CACHE.lock().ok().and_then(|cache| cache.clone());
+    if let Some(path) = &cached
+        && let Some(electrical) =
+            query_battery_electrical_device(windows::core::PCWSTR(path.as_ptr()))
+    {
+        return electrical;
+    }
+    if cached.is_some()
+        && let Ok(mut cache) = PATH_CACHE.lock()
+    {
+        *cache = None;
+    }
+    for path in battery_device_paths() {
+        if let Some(electrical) =
+            query_battery_electrical_device(windows::core::PCWSTR(path.as_ptr()))
+        {
+            if let Ok(mut cache) = PATH_CACHE.lock() {
+                *cache = Some(path);
+            }
+            return electrical;
+        }
+    }
+    BatteryElectrical::default()
+}
+
+/// Open one battery device and read its `BATTERY_STATUS`. `Some` means the
+/// status IOCTL succeeded (values may still be individually unavailable);
+/// the capabilities query only decides whether Rate is milliwatts, so its
+/// failure keeps voltage and drops current/power instead of failing all.
+#[cfg(windows)]
+fn query_battery_electrical_device(path: windows::core::PCWSTR) -> Option<BatteryElectrical> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Power::{
+        BATTERY_CAPACITY_RELATIVE, BATTERY_STATUS, BATTERY_WAIT_STATUS, IOCTL_BATTERY_QUERY_STATUS,
+    };
+
+    let handle = open_battery_device(path)?;
+    let electrical = (|| {
+        let tag = battery_device_tag(handle)?;
+        let rate_is_milliwatts = query_battery_information(handle, tag)
+            .is_some_and(|info| info.Capabilities & BATTERY_CAPACITY_RELATIVE == 0);
+        // Timeout 0 returns the current status immediately.
+        let wait = BATTERY_WAIT_STATUS {
+            BatteryTag: tag,
+            ..Default::default()
+        };
+        let mut status = BATTERY_STATUS::default();
+        let mut returned = 0u32;
+        // SAFETY: wait/status are valid BATTERY_WAIT_STATUS / BATTERY_STATUS
+        // buffers with matching sizes.
+        unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_BATTERY_QUERY_STATUS,
+                Some(&wait as *const BATTERY_WAIT_STATUS as *const core::ffi::c_void),
+                std::mem::size_of::<BATTERY_WAIT_STATUS>() as u32,
+                Some(&mut status as *mut BATTERY_STATUS as *mut core::ffi::c_void),
+                std::mem::size_of::<BATTERY_STATUS>() as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .ok()?;
+        Some(battery_electrical_from_raw(
+            status.Voltage,
+            status.Rate,
+            rate_is_milliwatts,
+        ))
+    })();
+    // SAFETY: handle came from a successful CreateFileW and is closed once.
+    let _ = unsafe { CloseHandle(handle) };
+    electrical
 }
 #[cfg(not(windows))]
 pub fn battery() -> BatteryInfo {
@@ -120,6 +721,30 @@ pub fn battery() -> BatteryInfo {
                         .and_then(|s| s.trim().parse::<f64>().ok())
                 };
                 let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
+                let read_u32 = |name: &str| {
+                    std::fs::read_to_string(path.join(name))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0)
+                };
+                // energy_* is µWh (convert to mWh); charge_* is µAh, where
+                // only the health ratio is meaningful, not an mWh label.
+                let health = if read_u32("energy_full_design") > 0 {
+                    battery_health_from_raw(
+                        read_u32("energy_full_design") / 1000,
+                        read_u32("energy_full") / 1000,
+                        read_u32("cycle_count"),
+                        true,
+                    )
+                } else {
+                    battery_health_from_raw(
+                        read_u32("charge_full_design"),
+                        read_u32("charge_full"),
+                        read_u32("cycle_count"),
+                        false,
+                    )
+                };
                 return BatteryInfo {
                     present: true,
                     percent: read("capacity").map(|v| v as f32),
@@ -129,6 +754,10 @@ pub fn battery() -> BatteryInfo {
                     power_w: read("power_now").map(|v| (v / 1_000_000.0) as f32),
                     voltage_v: read("voltage_now").map(|v| (v / 1_000_000.0) as f32),
                     current_a: read("current_now").map(|v| (v / 1_000_000.0) as f32),
+                    health_percent: health.health_percent,
+                    designed_capacity_mwh: health.designed_capacity_mwh,
+                    full_charged_capacity_mwh: health.full_charged_capacity_mwh,
+                    cycle_count: health.cycle_count,
                     source: "sysfs power_supply".into(),
                 };
             }
@@ -501,22 +1130,63 @@ pub fn sensor_bridge(path: &str) -> Vec<SensorReading> {
         .collect()
 }
 
+/// How long a captured FPS value may be shown after the last frame
+/// line arrived. The parser thread updates continuously while frames
+/// flow, so a value older than this means the game stopped presenting
+/// (closed, minimized, paused) — showing it as live would fabricate
+/// data, so it degrades to unavailable instead.
+const FPS_STALE_AFTER: Duration = Duration::from_secs(5);
+/// Minimum gap before respawning PresentMon after it exits or fails to
+/// start. Without it, a permission failure (the common case) respawned
+/// the process on every sample, forever.
+const PRESENTMON_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+fn fps_is_fresh(updated_at: Option<Instant>, now: Instant) -> bool {
+    updated_at.is_some_and(|t| now.saturating_duration_since(t) <= FPS_STALE_AFTER)
+}
+
+fn presentmon_may_retry(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_none_or(|t| now >= t)
+}
+
+fn fps_unavailable(message: impl Into<String>) -> FpsInfo {
+    FpsInfo {
+        available: false,
+        source: "PresentMon".into(),
+        message: message.into(),
+        ..Default::default()
+    }
+}
+
+/// Latest parsed FPS plus when the parser last saw a frame. The
+/// timestamp is what lets `poll` tell live capture from a leftover
+/// value; previously the bare `FpsInfo` was never cleared, so after
+/// PresentMon exited (or FPS was disabled) the last value kept being
+/// reported as live in the panel, history, metrics and Prometheus.
+struct SharedFps {
+    info: FpsInfo,
+    updated_at: Option<Instant>,
+}
+
+fn clear_shared_fps(message: &str) {
+    if let Ok(mut shared) = FPS_SHARED.lock() {
+        shared.info = fps_unavailable(message);
+        shared.updated_at = None;
+    }
+}
+
 pub struct PresentMon {
     child: Option<Child>,
     latest: FpsInfo,
-    started: Option<Instant>,
+    retry_at: Option<Instant>,
     executable: Option<PathBuf>,
 }
 impl Default for PresentMon {
     fn default() -> Self {
         Self {
             child: None,
-            latest: FpsInfo {
-                source: "PresentMon".into(),
-                message: "disabled".into(),
-                ..Default::default()
-            },
-            started: None,
+            latest: fps_unavailable("disabled"),
+            retry_at: None,
             executable: None,
         }
     }
@@ -525,13 +1195,32 @@ impl PresentMon {
     pub fn poll(&mut self, enabled: bool, configured_path: &str) -> FpsInfo {
         if !enabled {
             self.stop();
-            self.latest.message = "disabled".into();
+            self.retry_at = None;
+            self.latest = fps_unavailable("disabled");
+            return self.latest.clone();
+        }
+        if let Some(child) = &mut self.child
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            self.child = None;
+            self.retry_at = Some(Instant::now() + PRESENTMON_RETRY_AFTER);
+            let message = format!(
+                "PresentMon exited ({status}); check administrator/Performance Log Users permission"
+            );
+            clear_shared_fps(&message);
+            self.latest = fps_unavailable(message);
             return self.latest.clone();
         }
         if self.child.is_none() {
+            if !presentmon_may_retry(self.retry_at, Instant::now()) {
+                return self.latest.clone();
+            }
             self.executable = find_presentmon(configured_path);
             let Some(exe) = self.executable.clone() else {
-                self.latest = FpsInfo{available:false,source:"PresentMon".into(),message:"PresentMon.exe not found; install Intel PresentMon or set its path. Administrator or Performance Log Users permission may be required.".into(),..Default::default()};
+                clear_shared_fps("PresentMon.exe not found");
+                self.latest = fps_unavailable(
+                    "PresentMon.exe not found; install Intel PresentMon or set its path. Administrator or Performance Log Users permission may be required.",
+                );
                 return self.latest.clone();
             };
             // PresentMon console CSV mode. Arguments are kept conservative for
@@ -549,32 +1238,35 @@ impl PresentMon {
                 .spawn()
             {
                 Ok(mut child) => {
+                    // A new capture session must not inherit the
+                    // previous session's last value.
+                    clear_shared_fps("waiting for frames");
                     if let Some(stdout) = child.stdout.take() {
                         let shared = FPS_SHARED.clone();
                         std::thread::spawn(move || parse_presentmon(stdout, shared));
                     }
                     self.child = Some(child);
-                    self.started = Some(Instant::now());
-                    self.latest.message = "PresentMon starting".into();
+                    self.retry_at = None;
+                    self.latest = fps_unavailable("PresentMon starting");
                 }
                 Err(e) => {
-                    self.latest.message = format!("failed to start PresentMon: {e}");
+                    self.retry_at = Some(Instant::now() + PRESENTMON_RETRY_AFTER);
+                    let message = format!("failed to start PresentMon: {e}");
+                    clear_shared_fps(&message);
+                    self.latest = fps_unavailable(message);
+                    return self.latest.clone();
                 }
             }
         }
-        if let Some(child) = &mut self.child
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            self.child = None;
-            self.latest.available = false;
-            self.latest.message = format!(
-                "PresentMon exited ({status}); check administrator/Performance Log Users permission"
-            );
-        }
-        if let Ok(shared) = FPS_SHARED.lock()
-            && shared.fps.is_some()
-        {
-            self.latest = shared.clone();
+        if let Ok(mut shared) = FPS_SHARED.lock() {
+            if fps_is_fresh(shared.updated_at, Instant::now()) {
+                self.latest = shared.info.clone();
+            } else if shared.updated_at.is_some() {
+                // Frames stopped: the captured value is stale, not live.
+                shared.info = fps_unavailable("waiting for frames");
+                shared.updated_at = None;
+                self.latest = shared.info.clone();
+            }
         }
         self.latest.clone()
     }
@@ -583,6 +1275,7 @@ impl PresentMon {
             let _ = child.kill();
             let _ = child.wait();
         }
+        clear_shared_fps("disabled");
     }
 }
 impl Drop for PresentMon {
@@ -590,12 +1283,11 @@ impl Drop for PresentMon {
         self.stop();
     }
 }
-static FPS_SHARED: std::sync::LazyLock<std::sync::Arc<Mutex<FpsInfo>>> =
+static FPS_SHARED: std::sync::LazyLock<std::sync::Arc<Mutex<SharedFps>>> =
     std::sync::LazyLock::new(|| {
-        std::sync::Arc::new(Mutex::new(FpsInfo {
-            source: "PresentMon".into(),
-            message: "waiting for frames".into(),
-            ..Default::default()
+        std::sync::Arc::new(Mutex::new(SharedFps {
+            info: fps_unavailable("waiting for frames"),
+            updated_at: None,
         }))
     });
 fn find_presentmon(configured: &str) -> Option<PathBuf> {
@@ -616,7 +1308,7 @@ fn find_presentmon(configured: &str) -> Option<PathBuf> {
     }
     candidates.into_iter().find(|p| p.is_file())
 }
-fn parse_presentmon(stdout: std::process::ChildStdout, shared: std::sync::Arc<Mutex<FpsInfo>>) {
+fn parse_presentmon(stdout: std::process::ChildStdout, shared: std::sync::Arc<Mutex<SharedFps>>) {
     use std::io::{BufRead, BufReader};
     let reader = BufReader::new(stdout);
     let mut headers: Vec<String> = Vec::new();
@@ -664,14 +1356,16 @@ fn parse_presentmon(stdout: std::process::ChildStdout, shared: std::sync::Arc<Mu
             let mut sorted = frame_times.clone();
             sorted.sort_by(|a, b| a.total_cmp(b));
             let p99 = sorted[((sorted.len() as f32 * 0.99) as usize).min(sorted.len() - 1)];
-            if let Ok(mut fps) = shared.lock() {
-                fps.available = true;
-                fps.fps = Some(1000.0 / avg);
-                fps.frame_time_ms = Some(avg);
-                fps.one_percent_low = Some(1000.0 / p99);
-                fps.process_name = get(&["application", "processname", "process"]).cloned();
-                fps.pid = get(&["processid", "pid"]).and_then(|v| v.parse().ok());
-                fps.message = "live".into();
+            if let Ok(mut shared) = shared.lock() {
+                shared.info.available = true;
+                shared.info.source = "PresentMon".into();
+                shared.info.fps = Some(1000.0 / avg);
+                shared.info.frame_time_ms = Some(avg);
+                shared.info.one_percent_low = Some(1000.0 / p99);
+                shared.info.process_name = get(&["application", "processname", "process"]).cloned();
+                shared.info.pid = get(&["processid", "pid"]).and_then(|v| v.parse().ok());
+                shared.info.message = "live".into();
+                shared.updated_at = Some(Instant::now());
             }
         }
     }
@@ -766,6 +1460,179 @@ pub fn clean_memory(_process_ids: &[u32]) -> Result<String, String> {
     Err("EmptyWorkingSet memory cleaning is only supported on Windows".into())
 }
 
+/// `GetPriorityClass` return value → priority class. The constants are the
+/// documented `*_PRIORITY_CLASS` values; anything else (including 0, the
+/// error return) is unknown rather than guessed as Normal.
+pub fn priority_from_class(class: u32) -> Option<ProcessPriority> {
+    Some(match class {
+        0x0000_0040 => ProcessPriority::Idle, // IDLE_PRIORITY_CLASS
+        0x0000_4000 => ProcessPriority::BelowNormal, // BELOW_NORMAL_PRIORITY_CLASS
+        0x0000_0020 => ProcessPriority::Normal, // NORMAL_PRIORITY_CLASS
+        0x0000_8000 => ProcessPriority::AboveNormal, // ABOVE_NORMAL_PRIORITY_CLASS
+        0x0000_0080 => ProcessPriority::High, // HIGH_PRIORITY_CLASS
+        0x0000_0100 => ProcessPriority::Realtime, // REALTIME_PRIORITY_CLASS
+        _ => return None,
+    })
+}
+/// Priority class → `SetPriorityClass` argument. Inverse of
+/// [`priority_from_class`].
+pub fn priority_class(priority: ProcessPriority) -> u32 {
+    match priority {
+        ProcessPriority::Idle => 0x0000_0040,
+        ProcessPriority::BelowNormal => 0x0000_4000,
+        ProcessPriority::Normal => 0x0000_0020,
+        ProcessPriority::AboveNormal => 0x0000_8000,
+        ProcessPriority::High => 0x0000_0080,
+        ProcessPriority::Realtime => 0x0000_0100,
+    }
+}
+
+/// Current priority class of a process, queried on demand (context menu)
+/// rather than for every process on every tick. `None` when the process
+/// cannot be opened (protected/exited) or the platform has no priority
+/// classes — the UI then shows no current selection instead of guessing.
+#[cfg(windows)]
+pub fn process_priority(pid: u32) -> Option<ProcessPriority> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid <= 4 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let class = unsafe { GetPriorityClass(handle) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    priority_from_class(class)
+}
+#[cfg(not(windows))]
+pub fn process_priority(_pid: u32) -> Option<ProcessPriority> {
+    None
+}
+
+/// Set a process's priority class. The caller is responsible for the
+/// PID + start-time identity check (see `Collector::set_process_priority`);
+/// this only refuses the idle/system pseudo-processes and reports the OS
+/// error verbatim (typically access denied for elevated/protected targets).
+#[cfg(windows)]
+pub fn set_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_SET_INFORMATION, SetPriorityClass,
+    };
+    if pid <= 4 {
+        return Err("cannot change the priority of a system process".into());
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
+        .map_err(|e| format!("failed to open process {pid}: {e}"))?;
+    let result =
+        unsafe { SetPriorityClass(handle, PROCESS_CREATION_FLAGS(priority_class(priority))) }
+            .map_err(|e| format!("failed to set priority of process {pid}: {e}"));
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
+}
+#[cfg(not(windows))]
+pub fn set_process_priority(_pid: u32, _priority: ProcessPriority) -> Result<(), String> {
+    Err("setting process priority is only supported on Windows".into())
+}
+
+/// Logical CPUs present in an affinity mask, ascending. Bit `n` of a
+/// Windows affinity mask is logical processor `n` of the process's
+/// processor group.
+pub fn affinity_cpus(mask: u64) -> Vec<u32> {
+    (0..64).filter(|cpu| mask & (1u64 << cpu) != 0).collect()
+}
+
+/// Toggle one CPU in an affinity mask. Returns `None` when the CPU is not
+/// in the system mask (the OS would reject the result) or when toggling
+/// would leave the process with no CPU to run on — a process must always
+/// keep at least one.
+pub fn toggle_affinity(mask: u64, system_mask: u64, cpu: u32) -> Option<u64> {
+    if cpu >= 64 || system_mask & (1u64 << cpu) == 0 {
+        return None;
+    }
+    let next = mask ^ (1u64 << cpu);
+    (next != 0).then_some(next)
+}
+
+/// "0, 2, 3" for status messages; empty mask formats as "none" rather
+/// than an empty string that reads like a formatting bug.
+pub fn format_affinity_cpus(mask: u64) -> String {
+    let cpus = affinity_cpus(mask);
+    if cpus.is_empty() {
+        return "none".into();
+    }
+    cpus.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Current affinity of a process as `(process_mask, system_mask)`,
+/// queried on demand (context menu). `None` when the process cannot be
+/// opened (protected/exited) or the platform has no affinity masks —
+/// the UI then says unavailable instead of guessing. On machines with
+/// more than 64 logical processors the masks cover the process's
+/// processor group, which is all `GetProcessAffinityMask` reports.
+#[cfg(windows)]
+pub fn process_affinity(pid: u32) -> Option<(u64, u64)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetProcessAffinityMask, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid <= 4 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let (mut process_mask, mut system_mask) = (0usize, 0usize);
+    let result = unsafe { GetProcessAffinityMask(handle, &mut process_mask, &mut system_mask) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result.ok()?;
+    (process_mask != 0 && system_mask != 0).then_some((process_mask as u64, system_mask as u64))
+}
+#[cfg(not(windows))]
+pub fn process_affinity(_pid: u32) -> Option<(u64, u64)> {
+    None
+}
+
+/// Set a process's affinity mask. The caller is responsible for the
+/// PID + start-time identity check (see `Collector::set_process_affinity`);
+/// this refuses the idle/system pseudo-processes, an empty mask (no CPU
+/// left to run on) and reports the OS error verbatim (typically access
+/// denied for elevated/protected targets, or a mask outside the system
+/// mask).
+#[cfg(windows)]
+pub fn set_process_affinity(pid: u32, mask: u64) -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_INFORMATION, SetProcessAffinityMask,
+    };
+    if pid <= 4 {
+        return Err("cannot change the affinity of a system process".into());
+    }
+    if mask == 0 {
+        return Err("affinity mask must keep at least one CPU".into());
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
+        .map_err(|e| format!("failed to open process {pid}: {e}"))?;
+    let result = unsafe { SetProcessAffinityMask(handle, mask as usize) }
+        .map_err(|e| format!("failed to set affinity of process {pid}: {e}"));
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
+}
+#[cfg(not(windows))]
+pub fn set_process_affinity(_pid: u32, _mask: u64) -> Result<(), String> {
+    Err("setting process affinity is only supported on Windows".into())
+}
+
 pub fn open_task_manager() -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -847,19 +1714,61 @@ pub fn open_file_location(path: &Path) -> Result<(), String> {
 }
 pub fn clean_temp() -> Result<String, String> {
     let temp = std::env::temp_dir();
+    let (files, bytes, skipped_links) = clean_temp_dir(&temp)?;
+    let mut message = format!(
+        "Removed {files} temporary files ({}) from {}",
+        crate::util::format_bytes(bytes),
+        temp.display()
+    );
+    if skipped_links > 0 {
+        message.push_str(&format!(
+            "; skipped {skipped_links} symbolic link(s)/junction(s) instead of following them"
+        ));
+    }
+    Ok(message)
+}
+
+/// Delete regular files under `temp` (bounded depth), returning
+/// `(files, bytes, skipped_links)`.
+///
+/// Symbolic links and Windows directory junctions are never followed
+/// or deleted: `Path::is_dir` and `DirEntry::metadata` resolve links,
+/// so the previous walk happily descended through a junction planted
+/// (or legitimately created) inside Temp and deleted files in the
+/// target directory — potentially the user's documents — four levels
+/// deep. Entry types come from `DirEntry::file_type`, which does not
+/// follow links. A root-like temp path (`/`, `C:\`, …) is refused
+/// outright: `TEMP` misconfigured to a drive root must not turn this
+/// toolbox button into a drive wipe.
+fn clean_temp_dir(temp: &Path) -> Result<(u64, u64, u64), String> {
+    if temp.parent().is_none() || temp.components().count() <= 1 {
+        return Err(format!(
+            "refusing to clean suspicious temp directory: {}",
+            temp.display()
+        ));
+    }
     let mut files = 0u64;
     let mut bytes = 0u64;
-    fn walk(dir: &Path, files: &mut u64, bytes: &mut u64, depth: usize) {
+    let mut skipped_links = 0u64;
+    fn walk(dir: &Path, files: &mut u64, bytes: &mut u64, skipped_links: &mut u64, depth: usize) {
         if depth > 4 {
             return;
         }
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    *skipped_links += 1;
+                    continue;
+                }
                 let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, files, bytes, depth + 1);
+                if file_type.is_dir() {
+                    walk(&path, files, bytes, skipped_links, depth + 1);
                     let _ = std::fs::remove_dir(&path);
-                } else if let Ok(meta) = entry.metadata()
+                } else if file_type.is_file()
+                    && let Ok(meta) = entry.metadata()
                     && std::fs::remove_file(&path).is_ok()
                 {
                     *files += 1;
@@ -868,12 +1777,8 @@ pub fn clean_temp() -> Result<String, String> {
             }
         }
     }
-    walk(&temp, &mut files, &mut bytes, 0);
-    Ok(format!(
-        "Removed {files} temporary files ({}) from {}",
-        crate::util::format_bytes(bytes),
-        temp.display()
-    ))
+    walk(temp, &mut files, &mut bytes, &mut skipped_links, 0);
+    Ok((files, bytes, skipped_links))
 }
 #[cfg(windows)]
 pub fn set_prevent_sleep(enabled: bool) {
@@ -914,33 +1819,163 @@ pub fn turn_off_display() -> Result<(), String> {
         Err("only supported on Windows".into())
     }
 }
+/// Interpret a `shutdown.exe` exit code. The command reports refusal
+/// through its exit code, not by failing to launch: scheduling while a
+/// shutdown is already pending exits 1190
+/// (ERROR_SHUTDOWN_IS_SCHEDULED) and cancelling with nothing pending
+/// exits 1116 (ERROR_NO_SHUTDOWN_IN_PROGRESS). Ignoring the status —
+/// as this code used to — told the user "shutdown scheduled in N
+/// minutes" / "shutdown cancelled" when Windows had done neither,
+/// which for a shutdown timer is exactly the wrong thing to misreport.
+#[cfg(any(windows, test))]
+fn shutdown_command_result(action: &str, code: Option<i32>) -> Result<(), String> {
+    match code {
+        Some(0) => Ok(()),
+        Some(1190) => {
+            Err("a shutdown is already scheduled; cancel it before scheduling another".into())
+        }
+        Some(1116) => Err("no shutdown is in progress, so there is nothing to cancel".into()),
+        Some(code) => Err(format!(
+            "shutdown.exe {action} failed with exit code {code}"
+        )),
+        None => Err(format!("shutdown.exe {action} was terminated abnormally")),
+    }
+}
 pub fn schedule_shutdown(minutes: u64) -> Result<(), String> {
+    // Zero minutes would mean "shut down now", which the Toolbox UI
+    // never offers (its range starts at 1); refuse it here too so no
+    // caller can turn a timer into an immediate shutdown by accident.
+    let seconds = minutes
+        .checked_mul(60)
+        .filter(|_| minutes >= 1)
+        .ok_or("shutdown delay must be at least 1 minute")?;
     #[cfg(windows)]
     {
-        Command::new("shutdown.exe")
-            .args(["/s", "/t", &(minutes * 60).to_string()])
+        let status = Command::new("shutdown.exe")
+            .args(["/s", "/t", &seconds.to_string()])
             .status()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        shutdown_command_result("schedule", status.code())
     }
     #[cfg(not(windows))]
     {
-        let _ = minutes;
+        let _ = seconds;
         Err("only supported on Windows".into())
     }
 }
 pub fn cancel_shutdown() -> Result<(), String> {
     #[cfg(windows)]
     {
-        Command::new("shutdown.exe")
+        let status = Command::new("shutdown.exe")
             .arg("/a")
             .status()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        shutdown_command_result("cancel", status.code())
     }
     #[cfg(not(windows))]
     {
         Err("only supported on Windows".into())
+    }
+}
+/// Parse a release version (`v1.2.3`, `1.2`, `1.2.3-beta.1+build`) into
+/// comparable core numbers plus prerelease identifiers. `None` for
+/// anything that is not a plain numeric version, so a malformed or
+/// missing tag is reported as such instead of as an available update.
+fn parse_version(version: &str) -> Option<(Vec<u64>, Vec<String>)> {
+    let version = version.trim();
+    let version = version
+        .strip_prefix('v')
+        .or_else(|| version.strip_prefix('V'))
+        .unwrap_or(version);
+    // Build metadata never affects precedence.
+    let (version, build) = match version.split_once('+') {
+        Some((version, build)) => (version, Some(build)),
+        None => (version, None),
+    };
+    if build == Some("") {
+        return None;
+    }
+    let (core, prerelease) = match version.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, pre),
+        Some(_) => return None,
+        None => (version, ""),
+    };
+    if core.is_empty() {
+        return None;
+    }
+    let mut numbers = Vec::new();
+    for part in core.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        numbers.push(part.parse().ok()?);
+    }
+    let prerelease = if prerelease.is_empty() {
+        Vec::new()
+    } else {
+        prerelease.split('.').map(str::to_string).collect()
+    };
+    if prerelease.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    Some((numbers, prerelease))
+}
+
+/// Semver precedence: numeric core (missing components count as 0, so
+/// `v0.1` equals `0.1.0`), a release outranks its own prereleases, and
+/// prerelease identifiers compare numerically when both are numeric.
+fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (a_core, a_pre) = parse_version(a)?;
+    let (b_core, b_pre) = parse_version(b)?;
+    for i in 0..a_core.len().max(b_core.len()) {
+        let ord = a_core
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&b_core.get(i).copied().unwrap_or(0));
+        if ord != Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    match (a_pre.is_empty(), b_pre.is_empty()) {
+        (true, true) => Some(Ordering::Equal),
+        (true, false) => Some(Ordering::Greater),
+        (false, true) => Some(Ordering::Less),
+        (false, false) => {
+            for (x, y) in a_pre.iter().zip(b_pre.iter()) {
+                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+                    // Numeric identifiers rank below alphanumeric ones.
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return Some(ord);
+                }
+            }
+            Some(a_pre.len().cmp(&b_pre.len()))
+        }
+    }
+}
+
+/// What to tell the user about the latest release tag. Only a strictly
+/// newer tag is an update: string equality used to announce the older
+/// published release as "latest" to anyone running a newer build (and
+/// `v0.1` vs `0.1.0` as an update to the same version), inviting a
+/// downgrade on every startup auto-check.
+fn update_message(current_version: &str, tag: &str, url: &str) -> Result<String, String> {
+    use std::cmp::Ordering;
+    match compare_versions(tag, current_version) {
+        Some(Ordering::Greater) => Ok(format!(
+            "Latest release: {tag} (current {current_version})\n{url}"
+        )),
+        Some(Ordering::Equal) => Ok(format!("Already up to date ({current_version}).")),
+        Some(Ordering::Less) => Ok(format!(
+            "Already up to date ({current_version}; latest release is {tag})."
+        )),
+        None => Err(format!("unexpected release tag: {tag}")),
     }
 }
 pub fn check_update(current_version: &str) -> Result<String, String> {
@@ -957,18 +1992,12 @@ pub fn check_update(current_version: &str) -> Result<String, String> {
     let tag = value
         .get("tag_name")
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+        .ok_or("latest release has no tag_name")?;
     let url = value
         .get("html_url")
         .and_then(|v| v.as_str())
         .unwrap_or("https://github.com/S842155114/ResourcesMonitor/releases");
-    if tag.trim_start_matches('v') == current_version {
-        Ok(format!("Already up to date ({current_version})."))
-    } else {
-        Ok(format!(
-            "Latest release: {tag} (current {current_version})\n{url}"
-        ))
-    }
+    update_message(current_version, tag, url)
 }
 
 #[cfg(windows)]
@@ -1012,10 +2041,78 @@ pub fn window_is_visible(_hwnd: isize) -> Option<bool> {
     None
 }
 
+/// Bounds of the virtual screen — the union of every attached monitor —
+/// in physical pixels as `(left, top, right, bottom)`. `left`/`top` are
+/// negative when a monitor sits left of or above the primary. This is
+/// what "clamp to screen" must clamp against: egui only reports the
+/// current monitor's size, and clamping into `[0, monitor_size]` would
+/// yank a window legitimately placed on a secondary monitor back to the
+/// primary. `None` when unknown (non-Windows, or the OS reports no
+/// virtual screen), in which case callers must not guess bounds.
+#[cfg(windows)]
+pub fn virtual_screen_bounds() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    // SAFETY: GetSystemMetrics only reads system metrics.
+    let (x, y, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((x, y, x + width, y + height))
+}
+#[cfg(not(windows))]
+pub fn virtual_screen_bounds() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
 #[cfg(test)]
 mod battery_tests {
-    use super::{battery_percent_from_capacity, battery_rate_watts};
+    use super::{
+        Duration, FPS_STALE_AFTER, Instant, PRESENTMON_RETRY_AFTER, battery_electrical_from_raw,
+        battery_health_from_raw, battery_percent_from_capacity, battery_rate_watts, fps_is_fresh,
+        fps_unavailable, presentmon_may_retry,
+    };
 
+    #[test]
+    fn fps_value_goes_stale_without_new_frames() {
+        let now = Instant::now();
+        assert!(!fps_is_fresh(None, now));
+        assert!(fps_is_fresh(Some(now), now));
+        assert!(fps_is_fresh(Some(now - Duration::from_secs(4)), now));
+        // Past the stale window the last captured value must degrade
+        // to unavailable instead of being shown as live forever.
+        assert!(!fps_is_fresh(
+            Some(now - FPS_STALE_AFTER - Duration::from_millis(1)),
+            now
+        ));
+    }
+    #[test]
+    fn presentmon_respawn_waits_out_the_retry_gap() {
+        let now = Instant::now();
+        assert!(presentmon_may_retry(None, now));
+        assert!(!presentmon_may_retry(
+            Some(now + PRESENTMON_RETRY_AFTER),
+            now
+        ));
+        assert!(presentmon_may_retry(Some(now), now));
+    }
+    #[test]
+    fn unavailable_fps_carries_no_value() {
+        let info = fps_unavailable("disabled");
+        assert!(!info.available);
+        assert_eq!(info.fps, None);
+        assert_eq!(info.frame_time_ms, None);
+        assert_eq!(info.one_percent_low, None);
+    }
     #[test]
     fn rate_converts_signed_milliwatts() {
         assert_eq!(battery_rate_watts(12_500), Some(12.5));
@@ -1036,6 +2133,82 @@ mod battery_tests {
         assert_eq!(battery_percent_from_capacity(u32::MAX, 50_000), None);
         assert_eq!(battery_percent_from_capacity(25_000, u32::MAX), None);
         assert_eq!(battery_percent_from_capacity(25_000, 0), None);
+    }
+
+    #[test]
+    fn health_from_capacities() {
+        let health = battery_health_from_raw(50_000, 42_500, 312, true);
+        assert_eq!(health.health_percent, Some(85.0));
+        assert_eq!(health.designed_capacity_mwh, Some(50_000));
+        assert_eq!(health.full_charged_capacity_mwh, Some(42_500));
+        assert_eq!(health.cycle_count, Some(312));
+        // New battery whose full capacity exceeds the design rating.
+        assert_eq!(
+            battery_health_from_raw(50_000, 51_000, 3, true).health_percent,
+            Some(102.0)
+        );
+    }
+
+    #[test]
+    fn health_unknown_values_stay_unavailable() {
+        // BATTERY_UNKNOWN_CAPACITY / zero capacities and an unreported
+        // (zero) cycle count must not fabricate readings.
+        let health = battery_health_from_raw(u32::MAX, 0, 0, true);
+        assert!(health.is_empty());
+        let health = battery_health_from_raw(50_000, u32::MAX, u32::MAX, true);
+        assert_eq!(health.health_percent, None);
+        assert_eq!(health.designed_capacity_mwh, Some(50_000));
+        assert_eq!(health.cycle_count, None);
+    }
+
+    #[test]
+    fn electrical_from_voltage_and_rate() {
+        // 12.5 V discharging at 25 W -> -2 A; charging flips both signs.
+        let e = battery_electrical_from_raw(12_500, -25_000, true);
+        assert_eq!(e.voltage_v, Some(12.5));
+        assert_eq!(e.power_w, Some(-25.0));
+        assert_eq!(e.current_a, Some(-2.0));
+        let e = battery_electrical_from_raw(12_500, 25_000, true);
+        assert_eq!(e.current_a, Some(2.0));
+        // Idle on AC: a real zero rate is a real zero current.
+        let e = battery_electrical_from_raw(12_500, 0, true);
+        assert_eq!(e.current_a, Some(0.0));
+    }
+
+    #[test]
+    fn electrical_unknown_values_stay_unavailable() {
+        // BATTERY_UNKNOWN_VOLTAGE / zero voltage: no voltage, and current
+        // cannot be derived without it, but power still reports.
+        for voltage_mv in [u32::MAX, 0] {
+            let e = battery_electrical_from_raw(voltage_mv, -25_000, true);
+            assert_eq!(e.voltage_v, None);
+            assert_eq!(e.current_a, None);
+            assert_eq!(e.power_w, Some(-25.0));
+        }
+        // BATTERY_UNKNOWN_RATE: voltage reports, power/current do not.
+        let e = battery_electrical_from_raw(12_500, i32::MIN, true);
+        assert_eq!(e.voltage_v, Some(12.5));
+        assert_eq!(e.power_w, None);
+        assert_eq!(e.current_a, None);
+    }
+
+    #[test]
+    fn electrical_relative_rate_is_not_milliwatts() {
+        // Relative-capacity drivers report Rate in units/hour; treating it
+        // as mW would fabricate power and current.
+        let e = battery_electrical_from_raw(12_500, -25, false);
+        assert_eq!(e.voltage_v, Some(12.5));
+        assert_eq!(e.power_w, None);
+        assert_eq!(e.current_a, None);
+    }
+
+    #[test]
+    fn relative_capacities_give_ratio_without_mwh() {
+        let health = battery_health_from_raw(100, 80, 120, false);
+        assert_eq!(health.health_percent, Some(80.0));
+        assert_eq!(health.designed_capacity_mwh, None);
+        assert_eq!(health.full_charged_capacity_mwh, None);
+        assert_eq!(health.cycle_count, Some(120));
     }
 }
 
@@ -1111,5 +2284,237 @@ mod open_file_location_tests {
     fn empty_and_missing_paths_are_errors() {
         assert!(open_file_location(Path::new("")).is_err());
         assert!(open_file_location(Path::new("/definitely/not/here/app.exe")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::{priority_class, priority_from_class};
+    use crate::model::ProcessPriority;
+
+    #[test]
+    fn priority_classes_round_trip() {
+        for priority in [
+            ProcessPriority::Idle,
+            ProcessPriority::BelowNormal,
+            ProcessPriority::Normal,
+            ProcessPriority::AboveNormal,
+            ProcessPriority::High,
+            ProcessPriority::Realtime,
+        ] {
+            assert_eq!(
+                priority_from_class(priority_class(priority)),
+                Some(priority)
+            );
+        }
+        // Documented *_PRIORITY_CLASS values, pinned so a typo in either
+        // direction is caught.
+        assert_eq!(priority_class(ProcessPriority::Idle), 0x40);
+        assert_eq!(priority_class(ProcessPriority::Normal), 0x20);
+        assert_eq!(priority_class(ProcessPriority::High), 0x80);
+        assert_eq!(priority_class(ProcessPriority::Realtime), 0x100);
+    }
+
+    #[test]
+    fn unknown_priority_class_is_none_not_normal() {
+        assert_eq!(priority_from_class(0), None); // GetPriorityClass error
+        assert_eq!(priority_from_class(0x1), None);
+        assert_eq!(priority_from_class(u32::MAX), None);
+    }
+
+    #[test]
+    fn realtime_is_never_offered_as_a_target() {
+        assert!(!ProcessPriority::SETTABLE.contains(&ProcessPriority::Realtime));
+        assert_eq!(ProcessPriority::SETTABLE.len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::{
+        affinity_cpus, format_affinity_cpus, parse_file_nr_handle_count,
+        parse_loadavg_thread_count, parse_meminfo_commit, system_counts_from_raw, toggle_affinity,
+    };
+
+    #[test]
+    fn cpus_listed_ascending_from_mask_bits() {
+        assert_eq!(affinity_cpus(0b1011), vec![0, 1, 3]);
+        assert_eq!(affinity_cpus(0), Vec::<u32>::new());
+        assert_eq!(affinity_cpus(1u64 << 63), vec![63]);
+        assert_eq!(format_affinity_cpus(0b101), "0, 2");
+        assert_eq!(format_affinity_cpus(0), "none");
+    }
+
+    #[test]
+    fn toggle_adds_and_removes_within_system_mask() {
+        let system = 0b1111;
+        assert_eq!(toggle_affinity(0b0001, system, 2), Some(0b0101));
+        assert_eq!(toggle_affinity(0b0101, system, 2), Some(0b0001));
+        // CPU outside the system mask: the OS would reject the result.
+        assert_eq!(toggle_affinity(0b0001, system, 4), None);
+        assert_eq!(toggle_affinity(0b0001, system, 64), None);
+    }
+
+    #[test]
+    fn last_cpu_cannot_be_toggled_off() {
+        // A process must always keep at least one CPU to run on.
+        assert_eq!(toggle_affinity(0b0010, 0b1111, 1), None);
+    }
+
+    #[test]
+    fn system_counts_scale_commit_pages() {
+        let counts = system_counts_from_raw(210, 3200, 98_000, 1_000_000, 2_000_000, 4096);
+        assert_eq!(counts.process_count, Some(210));
+        assert_eq!(counts.thread_count, Some(3200));
+        assert_eq!(counts.handle_count, Some(98_000));
+        assert_eq!(counts.committed_bytes, Some(4_096_000_000));
+        assert_eq!(counts.commit_limit_bytes, Some(8_192_000_000));
+    }
+
+    #[test]
+    fn system_counts_zero_and_overflow_stay_unavailable() {
+        let counts = system_counts_from_raw(0, 0, 0, 10, 10, 0);
+        assert_eq!(counts.process_count, None);
+        assert_eq!(counts.committed_bytes, None);
+        let overflow = system_counts_from_raw(1, 1, 1, usize::MAX, usize::MAX, 4096);
+        assert_eq!(overflow.committed_bytes, None);
+        assert_eq!(overflow.commit_limit_bytes, None);
+    }
+
+    #[test]
+    fn procfs_parsers_read_counts_and_commit() {
+        assert_eq!(
+            parse_loadavg_thread_count("0.42 0.35 0.28 2/1843 12345\n"),
+            Some(1843)
+        );
+        assert_eq!(parse_loadavg_thread_count("garbage"), None);
+        assert_eq!(
+            parse_file_nr_handle_count("12345\t0\t9223372036854775807\n"),
+            Some(12345)
+        );
+        assert_eq!(parse_file_nr_handle_count("0 0 100"), None);
+        let (committed, limit) = parse_meminfo_commit(
+            "MemTotal:       16384000 kB\nCommitLimit:    8192000 kB\nCommitted_AS:   4096000 kB\n",
+        );
+        assert_eq!(committed, Some(4096000 * 1024));
+        assert_eq!(limit, Some(8192000 * 1024));
+        assert_eq!(parse_meminfo_commit("MemTotal: 1 kB\n"), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod clean_temp_tests {
+    use super::clean_temp_dir;
+    use std::path::Path;
+
+    #[test]
+    fn root_like_temp_path_is_refused() {
+        // TEMP misconfigured to a filesystem root must not become a
+        // drive wipe.
+        assert!(clean_temp_dir(Path::new("/")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_followed_out_of_temp() {
+        let base = std::env::temp_dir().join(format!("rm-clean-temp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let temp = base.join("temp");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(temp.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(temp.join("a.tmp"), b"12345").unwrap();
+        std::fs::write(temp.join("sub").join("b.tmp"), b"123").unwrap();
+        std::fs::write(outside.join("keep.txt"), b"important").unwrap();
+        // A directory link and a file link pointing outside Temp: the
+        // old is_dir()/metadata() walk followed both and deleted the
+        // target's files.
+        std::os::unix::fs::symlink(&outside, temp.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("keep.txt"), temp.join("linked-file")).unwrap();
+
+        let (files, bytes, skipped_links) = clean_temp_dir(&temp).unwrap();
+        assert_eq!((files, bytes, skipped_links), (2, 8, 2));
+        assert!(!temp.join("a.tmp").exists());
+        assert!(!temp.join("sub").exists());
+        // Links and, crucially, their targets survive untouched.
+        assert!(temp.join("linked-dir").symlink_metadata().is_ok());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "important"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::{schedule_shutdown, shutdown_command_result};
+
+    #[test]
+    fn shutdown_exit_codes_are_not_reported_as_success() {
+        assert!(shutdown_command_result("schedule", Some(0)).is_ok());
+        // Already scheduled / nothing to cancel: Windows refused, so
+        // the UI must not claim the timer was set or cancelled.
+        let err = shutdown_command_result("schedule", Some(1190)).unwrap_err();
+        assert!(err.contains("already scheduled"), "{err}");
+        let err = shutdown_command_result("cancel", Some(1116)).unwrap_err();
+        assert!(err.contains("nothing to cancel"), "{err}");
+        let err = shutdown_command_result("schedule", Some(5)).unwrap_err();
+        assert!(err.contains("exit code 5"), "{err}");
+        assert!(shutdown_command_result("cancel", None).is_err());
+    }
+
+    #[test]
+    fn zero_minute_shutdown_is_refused() {
+        // /t 0 would shut down immediately; the timer must never do that.
+        let err = schedule_shutdown(0).unwrap_err();
+        assert!(err.contains("at least 1 minute"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::{compare_versions, update_message};
+    use std::cmp::Ordering;
+
+    #[test]
+    fn only_a_strictly_newer_release_is_an_update() {
+        let url = "https://example.invalid/releases";
+        let newer = update_message("0.1.0", "v0.2.0", url).unwrap();
+        assert!(newer.contains("Latest release: v0.2.0"), "{newer}");
+        // Same version, spelled differently, is not an update.
+        for tag in ["v0.1.0", "0.1.0", "v0.1", "V0.1.0+build"] {
+            let msg = update_message("0.1.0", tag, url).unwrap();
+            assert!(msg.contains("Already up to date"), "{tag}: {msg}");
+        }
+        // Running a newer build than the published release must not
+        // be announced as an update (i.e. a downgrade).
+        let ahead = update_message("0.2.0", "v0.1.0", url).unwrap();
+        assert!(ahead.contains("Already up to date"), "{ahead}");
+        assert!(ahead.contains("latest release is v0.1.0"), "{ahead}");
+        // Numeric, not lexicographic: 0.10 is newer than 0.9.
+        assert_eq!(
+            compare_versions("v0.10.0", "0.9.0"),
+            Some(Ordering::Greater)
+        );
+    }
+
+    #[test]
+    fn prerelease_and_malformed_tags_are_handled() {
+        let url = "https://example.invalid/releases";
+        // A release outranks its own prerelease, and prerelease
+        // numbers compare numerically.
+        assert_eq!(
+            compare_versions("v1.0.0", "1.0.0-beta.1"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_versions("v1.0.0-beta.10", "1.0.0-beta.2"),
+            Some(Ordering::Greater)
+        );
+        // A tag that is not a version is an error, never an update.
+        for tag in ["unknown", "", "v", "release-1", "v1..2", "v1.0-"] {
+            assert!(update_message("0.1.0", tag, url).is_err(), "{tag}");
+        }
     }
 }
