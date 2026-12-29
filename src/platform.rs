@@ -1076,16 +1076,38 @@ pub fn match_physical_disk<'a>(
 /// Optional external sensor bridge. HWiNFO/LibreHardwareMonitor exporters or a
 /// user script can atomically write JSON: {"sensors":[{id,name,category,value,unit,source}]}.
 /// This is deliberately read-only and never fabricates values when absent.
+/// Largest sensor-bridge file accepted, in bytes.
+const SENSOR_BRIDGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 pub fn sensor_bridge(path: &str) -> Vec<SensorReading> {
     if path.trim().is_empty() {
         return Vec::new();
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    // The bridge is re-read on every sample, and the path is user
+    // configuration: pointing it at a huge file (a growing exporter
+    // log, the wrong file entirely) must not load that file into
+    // memory once per sample. The previous code read the whole file
+    // with `read_to_string` and only then compared its length to the
+    // cap, so the "size capped" guarantee bounded nothing — the
+    // allocation had already happened. Read at most cap + 1 bytes:
+    // one byte past the cap proves the file is oversized without
+    // ever holding more than the cap in memory.
+    let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
-    if text.len() > 4 * 1024 * 1024 {
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    if file
+        .take(SENSOR_BRIDGE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > SENSOR_BRIDGE_MAX_BYTES
+    {
         return Vec::new();
     }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
     #[derive(serde::Deserialize)]
     struct Bridge {
         #[serde(default)]
@@ -2517,5 +2539,51 @@ mod update_tests {
         for tag in ["unknown", "", "v", "release-1", "v1..2", "v1.0-"] {
             assert!(update_message("0.1.0", tag, url).is_err(), "{tag}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sensor_bridge_tests {
+    use super::{SENSOR_BRIDGE_MAX_BYTES, sensor_bridge};
+
+    fn bridge_file(name: &str, contents: &[u8]) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rm-bridge-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridge.json");
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn bridge_reads_a_normal_file() {
+        let path = bridge_file(
+            "normal",
+            br#"{"sensors":[{"id":"cpu.temp","name":"CPU Temp","value":61.5,"unit":"C"}]}"#,
+        );
+        let sensors = sensor_bridge(path.to_str().unwrap());
+        assert_eq!(sensors.len(), 1);
+        assert_eq!(sensors[0].value, Some(61.5));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn oversized_bridge_file_is_rejected() {
+        // Valid JSON padded past the cap with trailing whitespace:
+        // rejected on size, exactly as before, but now without the
+        // whole file being loaded first.
+        let mut contents = br#"{"sensors":[]}"#.to_vec();
+        contents.resize(SENSOR_BRIDGE_MAX_BYTES as usize + 1, b' ');
+        let path = bridge_file("oversized", &contents);
+        assert!(sensor_bridge(path.to_str().unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn non_utf8_bridge_file_is_rejected() {
+        let path = bridge_file("utf8", &[0xff, 0xfe, b'{', b'}']);
+        assert!(sensor_bridge(path.to_str().unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

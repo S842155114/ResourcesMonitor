@@ -1,7 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use eframe::egui::{Vec2, ViewportBuilder};
-use resources_monitor::app::ResourcesApp;
+use resources_monitor::app::{ResourcesApp, declared_secret_plugin_inputs};
 use resources_monitor::collector::Collector;
 use resources_monitor::config::{DisplayMode, Settings, app_dirs};
 use resources_monitor::platform;
@@ -54,6 +54,10 @@ fn main() -> eframe::Result {
     if args.iter().any(|a| a == "--taskbar") {
         settings.mode = DisplayMode::Taskbar;
     }
+    // Register declared secret plugin inputs before this first save
+    // so it cannot persist one whose key name slips past the
+    // credential-name heuristic.
+    settings.secret_plugin_inputs = declared_secret_plugin_inputs(&config_dir);
     let _ = settings.save(&config_dir.join("settings.json"));
     let size = match settings.mode {
         DisplayMode::Dashboard => Vec2::new(1180.0, 760.0),

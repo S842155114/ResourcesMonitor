@@ -148,12 +148,12 @@ Each output becomes one row/tile value.
 | `key` | Stable identifier for the value. |
 | `label` | Display label. |
 | `path` | JSON path into the response (`$.stargazers_count`, `$.items[0].name`). For `text` responses, omit `path` to use the whole body (trimmed). |
-| `format` | `text`, `number`, `bytes`, `percent`, `duration`, or `date`. Controls unit formatting only. |
-| `unit` | Optional suffix shown after the value (e.g. `"°C"`, `"ms"`). |
+| `format` | `text`, `number`, `bytes`, `percent`, `duration`, or `date`. Controls unit formatting only: `number` thousands-groups (`1,234,567`), `percent` appends `%`, `bytes` humanizes a byte count (`1.5 KiB`), `duration` renders seconds as `HH:MM:SS`, and `date` renders an ISO timestamp as `YYYY-MM-DD HH:MM` (an epoch-seconds/milliseconds integer as UTC). A value that does not parse as the declared kind is shown verbatim. |
+| `unit` | Optional suffix shown after the value (e.g. `"°C"`, `"ms"`); appended without a space for `°`/`%` units, with one otherwise, and never to the fallback. `bytes`/`duration` already carry their own unit, so `unit` is ignored for them. |
 | `fallback` | Optional text shown when the path is missing (default: "—"). |
 
-If a path does not resolve, that output shows its fallback; other outputs still
-render. A plugin must not assume every field exists in every response (error
+If a path does not resolve, or resolves to `null`/empty, that output shows its
+fallback (`—` when none is declared); other outputs still render. A plugin must not assume every field exists in every response (error
 payloads, rate-limit bodies, etc.).
 
 ## Lifecycle and failure behaviour

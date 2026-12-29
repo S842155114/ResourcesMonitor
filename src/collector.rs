@@ -357,6 +357,9 @@ impl Collector {
         Ok(())
     }
     pub fn kill_process(&mut self, pid: u32, start_time: u64) -> Result<(), String> {
+        if let Some(refusal) = end_process_refusal(pid, std::process::id()) {
+            return Err(refusal.into());
+        }
         self.verify_process(pid, start_time, "end a different process")?;
         let Some(sys) = &mut self.system else {
             return Err("process collector unavailable".into());
@@ -375,12 +378,13 @@ impl Collector {
     /// gets the same PID + start-time identity check as ending a single
     /// process, and each descendant is re-checked against the snapshot
     /// it was discovered in before it is ended. ResourcesMonitor itself
-    /// is never ended as a side effect of being inside the tree.
+    /// is never ended, neither as the root nor as a side effect of
+    /// being inside the tree.
     /// Returns how many processes were ended; partial failures name the
     /// PIDs that could not be ended.
     pub fn kill_process_tree(&mut self, pid: u32, start_time: u64) -> Result<usize, String> {
-        if pid <= 4 {
-            return Err("cannot end the process tree of a system process".into());
+        if let Some(refusal) = end_process_refusal(pid, std::process::id()) {
+            return Err(refusal.into());
         }
         self.verify_process(pid, start_time, "end a different process tree")?;
         let Some(sys) = &mut self.system else {
@@ -731,6 +735,28 @@ fn sort_networks(networks: &mut [NetworkInfo], preferred: &str) {
     });
 }
 
+/// Why ending `pid` must be refused outright, if it must.
+///
+/// The tree kill always refused system processes (PID ≤ 4: Idle,
+/// System), but the single-process kill had no such guard, and
+/// neither path refused ResourcesMonitor itself — yet the process
+/// list offers "end process" on every row, including its own.
+/// Ending System is at best an access-denied error and at worst a
+/// bugcheck on an elevated run; ending itself skips the save-on-exit
+/// path, losing settings/history changes since the last periodic
+/// save, when closing the window does the same job cleanly. The UI
+/// disables the buttons on the same predicate; this is the
+/// enforcement behind it.
+pub(crate) fn end_process_refusal(pid: u32, own_pid: u32) -> Option<&'static str> {
+    if pid <= 4 {
+        Some("cannot end a system process (PID ≤ 4)")
+    } else if pid == own_pid {
+        Some("cannot end ResourcesMonitor itself; close the window instead")
+    } else {
+        None
+    }
+}
+
 /// Keep only the counter baselines whose key is still present in the
 /// current sample. Baselines are differenced over the elapsed time
 /// since the previous sample, so a stale entry is wrong twice over: it
@@ -800,9 +826,24 @@ pub(crate) fn process_tree_order(
 
 #[cfg(test)]
 mod process_tree_tests {
-    use super::{process_tree_order, prune_stale, sort_disks, sort_networks};
+    use super::{end_process_refusal, process_tree_order, prune_stale, sort_disks, sort_networks};
     use crate::model::{DiskInfo, NetworkInfo, Snapshot};
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn end_process_refuses_system_and_self_only() {
+        // Idle/System and anything in the reserved low range.
+        for pid in [0, 4] {
+            assert!(end_process_refusal(pid, 1234).is_some(), "pid {pid}");
+        }
+        // ResourcesMonitor's own row is in the list like any other;
+        // ending it would skip the save-on-exit path.
+        assert!(end_process_refusal(1234, 1234).is_some());
+        // Ordinary processes are endable, including PID 5 (just above
+        // the system range) and other instances of the app.
+        assert_eq!(end_process_refusal(5, 1234), None);
+        assert_eq!(end_process_refusal(4321, 1234), None);
+    }
 
     #[test]
     fn prune_stale_drops_exited_processes_keeps_live_ones() {

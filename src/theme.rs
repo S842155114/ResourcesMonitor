@@ -2,7 +2,7 @@ use eframe::egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Theme {
     pub name: String,
@@ -96,16 +96,42 @@ impl Theme {
         }
         theme
     }
+    /// Load bundled/legacy themes from `dir`, mapped onto the minimal
+    /// design (name, light/dark character and accent kept).
     pub fn load_dir(dir: &Path) -> Vec<Self> {
+        Self::load_dir_mapped(dir, true)
+    }
+    /// Load the user's own saved themes (the config directory the
+    /// theme editor writes to) verbatim. Minimalizing those too made
+    /// the editor a dead end: muted/safe/warn/crit/bar colours and
+    /// the radius/row-height/font sliders were discarded on the next
+    /// start, so a theme the user explicitly edited and saved never
+    /// survived a restart. Only bundled/legacy themes are mapped;
+    /// a theme the user saved is honoured as saved (numeric fields
+    /// still sanitized so a hand-edited file cannot break layout).
+    pub fn load_user_dir(dir: &Path) -> Vec<Self> {
+        Self::load_dir_mapped(dir, false)
+    }
+    fn load_dir_mapped(dir: &Path, minimalize: bool) -> Vec<Self> {
         let mut themes = Self::builtins();
         if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("json")
-                    && let Ok(text) = std::fs::read_to_string(&path)
+            // Sort for a stable winner when two files declare the
+            // same theme name; read_dir order is filesystem-dependent.
+            let mut paths: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("json"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Ok(text) = std::fs::read_to_string(&path)
                     && let Some(theme) = Self::from_json(&text)
                 {
-                    let theme = theme.minimalized();
+                    let theme = if minimalize {
+                        theme.minimalized()
+                    } else {
+                        theme.sanitized()
+                    };
                     if let Some(existing) = themes.iter_mut().find(|t| t.name == theme.name) {
                         *existing = theme;
                     } else {
@@ -115,6 +141,26 @@ impl Theme {
             }
         }
         themes
+    }
+    /// Clamp the numeric layout fields to ranges the UI can render,
+    /// replacing non-finite values with the defaults (`f32::clamp`
+    /// passes NaN through, and a NaN row height/font size would
+    /// poison window geometry and text layout every frame).
+    fn sanitized(mut self) -> Self {
+        let defaults = Self::minimal_light();
+        let sane = |value: f32, default: f32, lo: f32, hi: f32| {
+            if value.is_finite() {
+                value.clamp(lo, hi)
+            } else {
+                default
+            }
+        };
+        self.corner_radius = sane(self.corner_radius, defaults.corner_radius, 0.0, 28.0);
+        self.row_height = sane(self.row_height, defaults.row_height, 16.0, 80.0);
+        self.spacing = sane(self.spacing, defaults.spacing, 0.0, 32.0);
+        self.font_size = sane(self.font_size, defaults.font_size, 8.0, 32.0);
+        self.title_size = sane(self.title_size, defaults.title_size, 8.0, 48.0);
+        self
     }
     pub fn from_json(text: &str) -> Option<Self> {
         if let Ok(theme) = serde_json::from_str::<Self>(text) {
@@ -165,11 +211,8 @@ impl Theme {
             "{}.json",
             crate::util::sanitize_filename(&self.name)
         ));
-        std::fs::write(
-            path,
-            serde_json::to_string_pretty(self).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        crate::util::write_file_atomically(&path, text.as_bytes()).map_err(|e| e.to_string())
     }
     pub fn bg(&self) -> Color32 {
         parse_color(&self.background)
@@ -264,5 +307,40 @@ mod tests {
         assert_eq!(legacy.name, "Old");
         assert_eq!(legacy.accent, "#FB7185");
         assert_eq!(legacy.background, Theme::minimal_dark().background);
+    }
+    #[test]
+    fn user_saved_themes_load_verbatim_bundled_themes_minimalize() {
+        let dir = std::env::temp_dir().join(format!("rm-theme-load-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A theme as the editor saves it, with non-default muted/warn
+        // colours and layout numbers, plus a hand-edited NaN font size
+        // (serde_json cannot write NaN, so use an out-of-range value
+        // and a huge row height instead).
+        std::fs::write(
+            dir.join("mine.json"),
+            r##"{"name":"Mine","background":"#101418","panel":"#1B2129","text":"#E8EDF2","muted":"#7D8A99","accent":"#4CC2FF","safe":"#3FB68B","warn":"#E0A13E","crit":"#E5534B","bar_background":"#2A323C","corner_radius":12.0,"row_height":999.0,"spacing":8.0,"font_size":16.0,"title_size":18.0}"##,
+        )
+        .unwrap();
+        let user = Theme::load_user_dir(&dir)
+            .into_iter()
+            .find(|t| t.name == "Mine")
+            .unwrap();
+        assert_eq!(user.muted, "#7D8A99");
+        assert_eq!(user.warn, "#E0A13E");
+        assert_eq!(user.corner_radius, 12.0);
+        assert_eq!(user.font_size, 16.0);
+        // Out-of-range layout numbers are clamped, not honoured raw.
+        assert_eq!(user.row_height, 80.0);
+        // The same file through the bundled path is still mapped onto
+        // the minimal palette: only name, light/dark and accent stay.
+        let bundled = Theme::load_dir(&dir)
+            .into_iter()
+            .find(|t| t.name == "Mine")
+            .unwrap();
+        assert_eq!(bundled.accent, "#4CC2FF");
+        assert_eq!(bundled.muted, Theme::minimal_dark().muted);
+        assert_eq!(bundled.corner_radius, Theme::minimal_dark().corner_radius);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

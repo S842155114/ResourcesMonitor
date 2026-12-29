@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -151,6 +151,16 @@ pub struct Settings {
     pub plugin_inputs: BTreeMap<String, BTreeMap<String, String>>,
     pub plugin_enabled: BTreeMap<String, bool>,
     pub plugin_intervals: BTreeMap<String, u64>,
+    /// (plugin id, input key) pairs the plugin templates declare as
+    /// `secret`/`password` inputs. Those are session-only by contract
+    /// (plugin guide: never written to settings.json), so `save`
+    /// strips them whatever the key happens to be named; the name
+    /// heuristic in `is_sensitive_input_key` is only a backstop for
+    /// values whose template is no longer around. Populated from the
+    /// loaded templates at startup and whenever the plugin page
+    /// re-reads them; never serialized.
+    #[serde(skip)]
+    pub secret_plugin_inputs: BTreeSet<(String, String)>,
     pub alert_rules: Vec<AlertRule>,
     pub recorded_max_cpu_power_w: f32,
     pub recorded_max_gpu_power_w: f32,
@@ -203,6 +213,7 @@ impl Default for Settings {
             plugin_inputs: BTreeMap::new(),
             plugin_enabled: BTreeMap::new(),
             plugin_intervals: BTreeMap::new(),
+            secret_plugin_inputs: BTreeSet::new(),
             alert_rules: vec![
                 AlertRule::default(),
                 AlertRule {
@@ -285,30 +296,105 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        // Secrets are session-only: never write the web token or credential-like
-        // plugin inputs to settings.json. They remain in memory for this run and
-        // must be re-entered / regenerated after restart.
+        // Secrets are session-only: never write the web token or
+        // credential plugin inputs to settings.json. They remain in
+        // memory for this run and must be re-entered / regenerated
+        // after restart. Declared secret inputs are stripped by
+        // (plugin, key) pair — the previous name-only heuristic let a
+        // secret input named e.g. `key`, `bearer` or `cookie` through
+        // to disk in plain text, breaking the plugin guide's promise;
+        // the heuristic stays as a backstop for orphaned values.
         let mut disk = self.clone();
         disk.web_token.clear();
-        for inputs in disk.plugin_inputs.values_mut() {
-            inputs.retain(|key, _| !is_sensitive_input_key(key));
+        for (plugin_id, inputs) in disk.plugin_inputs.iter_mut() {
+            inputs.retain(|key, _| {
+                !is_sensitive_input_key(key)
+                    && !self
+                        .secret_plugin_inputs
+                        .contains(&(plugin_id.clone(), key.clone()))
+            });
         }
         disk.plugin_inputs.retain(|_, inputs| !inputs.is_empty());
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        std::fs::rename(tmp, path).map_err(|e| e.to_string())
+        let text = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
+        crate::util::write_file_atomically(path, text.as_bytes()).map_err(|e| e.to_string())
     }
     pub fn normalize(&mut self) {
         self.refresh_ms = self.refresh_ms.clamp(200, 5000);
         self.hidden_refresh_ms = self.hidden_refresh_ms.clamp(1000, 60_000);
-        self.opacity = self.opacity.clamp(0.25, 1.0);
-        self.ui_scale = self.ui_scale.clamp(0.6, 2.0);
-        self.panel_width = self.panel_width.clamp(200.0, 1200.0);
-        self.animation_speed = self.animation_speed.clamp(0.02, 1.0);
+        // `f32::clamp` passes NaN through, and serde_json writes a
+        // non-finite float as `null` — one such value would make the
+        // whole settings.json unloadable on the next start and fall
+        // back to defaults. Repair non-finite values to the default
+        // before clamping, here and for every float below.
+        self.opacity = sane_clamp(self.opacity, 0.92, 0.25, 1.0);
+        self.ui_scale = sane_clamp(self.ui_scale, 1.0, 0.6, 2.0);
+        self.panel_width = sane_clamp(self.panel_width, 280.0, 200.0, 1200.0);
+        self.animation_speed = sane_clamp(self.animation_speed, 0.35, 0.02, 1.0);
+        self.taskbar_offset = sane_clamp(self.taskbar_offset, 0.0, 0.0, 1000.0);
+        if let Some(position) = self.window_position
+            && !position.iter().all(|v| v.is_finite())
+        {
+            self.window_position = None;
+        }
+        // Threshold pairs must stay ordered and in range: the panel
+        // checks crit before warn, so a warn dragged (or hand-edited)
+        // above crit makes the warn color unreachable and everything
+        // past the lower value renders critical; a negative or
+        // non-finite threshold colors every reading. Swapping an
+        // inverted pair keeps both numbers the user entered.
+        let defaults = Thresholds::default();
+        let t = &mut self.thresholds;
+        normalize_pair(
+            &mut t.load_warn,
+            &mut t.load_crit,
+            (defaults.load_warn, defaults.load_crit),
+            0.0,
+            100.0,
+        );
+        normalize_pair(
+            &mut t.temp_warn,
+            &mut t.temp_crit,
+            (defaults.temp_warn, defaults.temp_crit),
+            0.0,
+            150.0,
+        );
+        normalize_pair(
+            &mut t.disk_warn_mb,
+            &mut t.disk_crit_mb,
+            (defaults.disk_warn_mb, defaults.disk_crit_mb),
+            0.0,
+            10_000.0,
+        );
+        normalize_pair(
+            &mut t.net_up_warn_mb,
+            &mut t.net_up_crit_mb,
+            (defaults.net_up_warn_mb, defaults.net_up_crit_mb),
+            0.0,
+            10_000.0,
+        );
+        normalize_pair(
+            &mut t.net_down_warn_mb,
+            &mut t.net_down_crit_mb,
+            (defaults.net_down_warn_mb, defaults.net_down_crit_mb),
+            0.0,
+            10_000.0,
+        );
+        // Same range as the settings slider: a hand-edited 0 would
+        // fire the temperature alert on every cooldown, forever.
+        self.alert_temp_threshold = sane_clamp(self.alert_temp_threshold, 85.0, 50.0, 110.0);
+        for rule in &mut self.alert_rules {
+            // A week is beyond any sustained/cooldown intent; the cap
+            // also keeps the engine's seconds-to-ms math far from
+            // overflow (it saturates as a second line of defence).
+            rule.duration_secs = rule.duration_secs.min(7 * 24 * 60 * 60);
+            rule.cooldown_secs = rule.cooldown_secs.min(7 * 24 * 60 * 60);
+            if !rule.threshold.is_finite() {
+                // Never/always-matching and unserializable (see
+                // above): disable rather than guess a threshold.
+                rule.threshold = 0.0;
+                rule.enabled = false;
+            }
+        }
         if self.metrics.is_empty() {
             self.metrics = default_metrics();
         }
@@ -419,6 +505,34 @@ const MAX_CPU_POWER_W: f32 = 1000.0;
 const MAX_GPU_POWER_W: f32 = 2000.0;
 const MAX_FPS: f32 = 1000.0;
 
+/// Clamp to `lo..=hi`, replacing a non-finite value with `default`
+/// (`clamp` alone passes NaN through and maps infinity to a bound
+/// that may not be what a corrupt value should become).
+fn sane_clamp(value: f32, default: f32, lo: f32, hi: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+/// Repair one warn/crit threshold pair: non-finite sides fall back to
+/// their defaults, both sides clamp to `lo..=hi`, and an inverted
+/// pair is swapped so warn is always reachable below crit.
+fn normalize_pair(warn: &mut f64, crit: &mut f64, defaults: (f64, f64), lo: f64, hi: f64) {
+    if !warn.is_finite() {
+        *warn = defaults.0;
+    }
+    if !crit.is_finite() {
+        *crit = defaults.1;
+    }
+    *warn = warn.clamp(lo, hi);
+    *crit = crit.clamp(lo, hi);
+    if warn > crit {
+        std::mem::swap(warn, crit);
+    }
+}
+
 fn sane_maximum(value: f32, default: f32, cap: f32) -> f32 {
     if value.is_finite() && value > 0.0 {
         value.min(cap)
@@ -512,6 +626,52 @@ mod tests {
         assert!(!replaced.contains("short"));
     }
     #[test]
+    fn normalize_repairs_inverted_and_non_finite_thresholds() {
+        let mut s = Settings::default();
+        // Inverted pair: swapped, both entered numbers kept.
+        s.thresholds.load_warn = 90.0;
+        s.thresholds.load_crit = 60.0;
+        // Out of range and non-finite sides.
+        s.thresholds.temp_warn = -10.0;
+        s.thresholds.temp_crit = f64::INFINITY;
+        s.thresholds.disk_warn_mb = f64::NAN;
+        s.thresholds.net_down_crit_mb = 1.0e9;
+        s.alert_temp_threshold = 0.0;
+        s.opacity = f32::NAN;
+        s.window_position = Some([f32::INFINITY, 10.0]);
+        s.alert_rules[0].duration_secs = u64::MAX;
+        s.alert_rules[0].cooldown_secs = u64::MAX;
+        s.alert_rules[1].threshold = f64::NAN;
+        s.normalize();
+        assert_eq!(
+            (s.thresholds.load_warn, s.thresholds.load_crit),
+            (60.0, 90.0)
+        );
+        assert_eq!(
+            (s.thresholds.temp_warn, s.thresholds.temp_crit),
+            (0.0, 80.0)
+        );
+        assert_eq!(
+            s.thresholds.disk_warn_mb,
+            Thresholds::default().disk_warn_mb
+        );
+        assert_eq!(s.thresholds.net_down_crit_mb, 10_000.0);
+        assert_eq!(s.alert_temp_threshold, 50.0);
+        assert_eq!(s.opacity, 0.92);
+        assert_eq!(s.window_position, None);
+        assert_eq!(s.alert_rules[0].duration_secs, 7 * 24 * 60 * 60);
+        assert_eq!(s.alert_rules[0].cooldown_secs, 7 * 24 * 60 * 60);
+        // A non-finite rule threshold disables the rule instead of
+        // serializing as null and corrupting the whole file.
+        assert!(!s.alert_rules[1].enabled);
+        assert!(s.alert_rules[1].threshold.is_finite());
+        // Everything normalized must round-trip through JSON.
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(!text.contains("null") || text.contains("\"window_position\":null"));
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.thresholds.load_warn, 60.0);
+    }
+    #[test]
     fn hidden_refresh_throttles_only_when_hidden() {
         let mut s = Settings {
             refresh_ms: 1000,
@@ -575,7 +735,21 @@ mod tests {
                 ("owner".into(), "octocat".into()),
                 ("token".into(), "do-not-persist".into()),
                 ("api_key".into(), "do-not-persist".into()),
+                // Declared `secret` in the template but innocuously
+                // named: the name heuristic alone used to write this
+                // to disk in plain text.
+                ("key".into(), "do-not-persist".into()),
+                ("bearer".into(), "do-not-persist".into()),
             ]),
+        );
+        s.secret_plugin_inputs.insert(("demo".into(), "key".into()));
+        s.secret_plugin_inputs
+            .insert(("demo".into(), "bearer".into()));
+        // The same key name on a different plugin is not a declared
+        // secret there and must persist.
+        s.plugin_inputs.insert(
+            "other".into(),
+            BTreeMap::from([("key".into(), "persist-me".into())]),
         );
         let path = std::env::temp_dir().join(format!(
             "resources-monitor-settings-test-{}.json",
@@ -585,7 +759,10 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(text.contains("octocat"));
+        assert!(text.contains("persist-me"));
         assert!(!text.contains("do-not-persist"));
+        // The declared-secret registry itself is never serialized.
+        assert!(!text.contains("secret_plugin_inputs"));
         assert_eq!(s.web_token, "do-not-persist-this-token");
     }
     #[test]

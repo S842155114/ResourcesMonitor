@@ -92,7 +92,7 @@ Data sources, in order of preference (most stable/public first):
 1. **sysinfo** for CPU, memory, disks, networks, processes, components and GPU basics (DXGI/PDH internally on Windows).
 2. **Win32 APIs** for battery status, single-instance mutex, HKCU auto-start, working-set trimming, Explorer/temp/shutdown toolbox actions, and tray/window integration.
 3. **NVIDIA NVML** (optional, dynamically loaded) for GPU temperature, power, fan, clocks and utilisation; absence degrades only those fields.
-4. **Optional JSON sensor bridge** for driver-backed values exported by tools such as HWiNFO or LibreHardwareMonitor. The bridge is read-only, size/count capped, and every value keeps its source label.
+4. **Optional JSON sensor bridge** for driver-backed values exported by tools such as HWiNFO or LibreHardwareMonitor. The bridge is read-only and size/count capped — the read itself is bounded at 4 MiB (it re-runs every sample, so an oversized or mis-pointed file is rejected without being loaded whole) — and every value keeps its source label.
 5. **External PresentMon** for FPS/frame time via CSV. It is not bundled; absence or insufficient permission makes FPS unavailable.
 
 Elevation: the app runs unelevated by default and does not install a driver or silently re-launch itself elevated. PresentMon may separately require administrator or Performance Log Users permission.

@@ -1,12 +1,12 @@
 use crate::anomaly::AnomalyEngine;
-use crate::collector::{Collector, process_tree_order};
+use crate::collector::{Collector, end_process_refusal, process_tree_order};
 use crate::config::{DisplayMode, Settings, app_dirs};
 use crate::history::HistoryStore;
 use crate::hotkey::{self, HotkeyEvent};
 use crate::i18n::{I18n, LANGUAGES};
 use crate::model::{ProcessPriority, Snapshot};
 use crate::platform;
-use crate::plugins::PluginEngine;
+use crate::plugins::{PluginEngine, is_secret_input};
 use crate::speedtest::{self, SpeedResult};
 use crate::theme::{Theme, color_to_hex, parse_color};
 use crate::util::{format_bytes, format_duration, format_rate, opt_f32};
@@ -112,12 +112,28 @@ pub struct ResourcesApp {
     prevent_sleep: bool,
     web: Option<WebServer>,
     shared_web: Shared,
+    /// When the history was last copied into `shared_web`, and its
+    /// length then. The snapshot syncs on every sample, but the
+    /// history (up to 100k points, ~8 MB) only needs to reach
+    /// `/api/history` periodically — cloning it per sample burned
+    /// that much memory bandwidth in the UI thread for as long as
+    /// the web monitor ran, which the `Arc` in `SharedState` was
+    /// meant to avoid on the serving side only.
+    web_history_sync: Option<(Instant, usize)>,
     speed_rx: Option<mpsc::Receiver<SpeedResult>>,
     speed_result: Option<SpeedResult>,
     update_rx: Option<mpsc::Receiver<String>>,
     smoothed: HashMap<String, f64>,
     collapsed: bool,
     last_window_save: Instant,
+    /// Settings changed outside an explicit save (window moved,
+    /// recorded power/FPS maximum grew) and not yet written. The
+    /// periodic check in `apply_window` only writes when this is
+    /// set: it used to serialize and fsync the whole settings file
+    /// every 5 seconds for the life of the process, window moved
+    /// or not — constant disk writes (and SSD wear) from a monitor
+    /// whose whole point is to sit idle in the corner.
+    settings_dirty: bool,
     /// Last window geometry actually sent to the OS. Geometry commands
     /// are only re-sent when the target changes (mode switch, panel
     /// metric count, monitor size, …); sending `InnerSize` every frame
@@ -150,6 +166,37 @@ pub struct ResourcesApp {
 }
 /// (pid, start_time, Option<(process_mask, system_mask)>)
 type AffinityCache = Option<(u32, u64, Option<(u64, u64)>)>;
+
+/// How stale `/api/history` may get while the web monitor runs.
+/// The snapshot still syncs every sample; only the history copy
+/// (up to 100k points) is throttled to this interval.
+const WEB_HISTORY_SYNC_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Whether the history copy in the shared web state is due for a
+/// refresh: never synced, interval elapsed, or the history shrank
+/// since the last sync (retention pruning after sleep can drop
+/// days of points at once, and serving those pruned points until
+/// the interval elapsed would resurrect them for web clients).
+fn history_sync_due(last: Option<(Instant, usize)>, now: Instant, len: usize) -> bool {
+    match last {
+        None => true,
+        Some((at, synced_len)) => {
+            len < synced_len || now.duration_since(at) >= WEB_HISTORY_SYNC_INTERVAL
+        }
+    }
+}
+
+/// Whether the window has moved enough since the saved position to
+/// be worth persisting. Sub-pixel jitter (DPI scaling reporting the
+/// same spot as 100.0 one frame and 100.4 the next) must not mark
+/// the settings dirty, or the periodic save is back to writing
+/// every few seconds; a missing saved position always counts.
+fn window_position_changed(saved: Option<[f32; 2]>, current: [f32; 2]) -> bool {
+    match saved {
+        None => true,
+        Some([x, y]) => (current[0] - x).abs() > 1.0 || (current[1] - y).abs() > 1.0,
+    }
+}
 
 enum CollectorCommand {
     Kill(u32, u64),
@@ -271,15 +318,22 @@ impl ResourcesApp {
         let settings_path = config_dir.join("settings.json");
         let mut settings = Settings::load(&settings_path);
         let asset_dirs = asset_dirs(&config_dir);
-        let mut themes = Vec::new();
-        for dir in &asset_dirs {
-            for theme in Theme::load_dir(&dir.join("themes")) {
-                if let Some(existing) = themes
-                    .iter_mut()
-                    .find(|t: &&mut Theme| t.name == theme.name)
-                {
-                    *existing = theme;
-                } else {
+        let mut themes: Vec<Theme> = Vec::new();
+        for (index, dir) in asset_dirs.iter().enumerate() {
+            // The first directory is the user's config directory,
+            // where the theme editor saves: those themes load
+            // verbatim. Bundled/legacy themes from the remaining
+            // asset directories are mapped onto the minimal design.
+            // First directory wins on a name clash, so a user theme
+            // is not overwritten by a bundled one (or by the
+            // builtins every load_dir call re-adds).
+            let loaded = if index == 0 {
+                Theme::load_user_dir(&dir.join("themes"))
+            } else {
+                Theme::load_dir(&dir.join("themes"))
+            };
+            for theme in loaded {
+                if !themes.iter().any(|t| t.name == theme.name) {
                     themes.push(theme);
                 }
             }
@@ -298,6 +352,10 @@ impl ResourcesApp {
             .find(|d| d.exists())
             .unwrap_or_else(|| config_dir.join("lang"));
         let i18n = I18n::load(&settings.language, &lang_dir);
+        // Declared secret/password plugin inputs are session-only:
+        // register them before any save can run so `Settings::save`
+        // strips them by (plugin, key) pair, not just by name.
+        settings.secret_plugin_inputs = declared_secret_plugin_inputs(&config_dir);
         let shared_settings = Arc::new(Mutex::new(settings.clone()));
         let snapshot_queue = Arc::new(SnapshotQueue::default());
         let collector_snapshot_queue = snapshot_queue.clone();
@@ -458,12 +516,14 @@ impl ResourcesApp {
             prevent_sleep: false,
             web: None,
             shared_web,
+            web_history_sync: None,
             speed_rx: None,
             speed_result: None,
             update_rx: None,
             smoothed: HashMap::new(),
             collapsed: false,
             last_window_save: Instant::now(),
+            settings_dirty: false,
             applied_window: None,
             replay_index: None,
             shutdown_minutes: 30,
@@ -503,7 +563,10 @@ impl ResourcesApp {
             *shared = self.settings.clone();
         }
         match self.settings.save(&self.settings_path) {
-            Ok(()) => self.status = self.i18n.t("settings_saved").into(),
+            Ok(()) => {
+                self.settings_dirty = false;
+                self.status = self.i18n.t("settings_saved").into();
+            }
             Err(e) => self.status = format!("{}: {e}", self.i18n.t("save_failed")),
         }
         self.theme = self
@@ -541,15 +604,25 @@ impl ResourcesApp {
                 // Serve the current snapshot/history immediately
                 // instead of null/empty until the next sample:
                 // poll only syncs while the server is running.
-                self.sync_shared_web();
+                self.sync_shared_web(true);
             }
             Err(e) => self.status = format!("web server failed: {e}"),
         }
     }
-    fn sync_shared_web(&self) {
+    fn sync_shared_web(&mut self, force_history: bool) {
+        let len = self.history.state.history.len();
+        // Build the history copy before taking the lock: cloning
+        // up to 100k points under it stalled every web handler
+        // (SSE included) for the duration of the copy.
+        let history = (force_history
+            || history_sync_due(self.web_history_sync, Instant::now(), len))
+        .then(|| std::sync::Arc::new(self.history.state.history.clone()));
         if let Ok(mut shared) = self.shared_web.lock() {
             shared.snapshot = Some(self.snapshot.clone());
-            shared.history = std::sync::Arc::new(self.history.state.history.clone());
+            if let Some(history) = history {
+                shared.history = history;
+                self.web_history_sync = Some((Instant::now(), len));
+            }
         }
     }
     fn check_update(&mut self) {
@@ -586,12 +659,15 @@ impl ResourcesApp {
                 self.status = format!("{}: {}", event.title, event.detail);
             }
             // Keep the power/FPS bar scales honest on hardware above
-            // the defaults; persisted by the periodic settings save.
-            self.settings.record_observed_maxima(
+            // the defaults; persisted by the periodic settings save,
+            // which only writes when something actually changed.
+            if self.settings.record_observed_maxima(
                 snapshot.cpu.power_w,
                 snapshot.primary_gpu().and_then(|g| g.power_w),
                 snapshot.fps.available.then_some(snapshot.fps.fps).flatten(),
-            );
+            ) {
+                self.settings_dirty = true;
+            }
             self.snapshot = snapshot;
             // Only pay the snapshot/history copy while the web
             // server is actually running. The history holds up to
@@ -600,7 +676,7 @@ impl ResourcesApp {
             // bandwidth in the UI thread even with the web monitor
             // disabled, which is the default.
             if self.web.is_some() {
-                self.sync_shared_web();
+                self.sync_shared_web(false);
             }
         }
         while let Ok(message) = self.message_rx.try_recv() {
@@ -769,12 +845,25 @@ impl ResourcesApp {
             .input(|i| i.viewport().monitor_size)
             .unwrap_or(Vec2::new(1920.0, 1080.0));
         let outer = ctx.input(|i| i.viewport().outer_rect);
-        if let Some(rect) = outer
-            && self.last_window_save.elapsed() > Duration::from_secs(5)
-        {
-            self.settings.window_position = Some([rect.min.x, rect.min.y]);
+        // Periodic persistence, but only on change: this used to
+        // rewrite (and fsync) the whole settings file every 5
+        // seconds whether or not anything had moved, for as long
+        // as the monitor ran. Now a write happens only when the
+        // window actually moved or a recorded maximum grew since
+        // the last save; a failed write stays dirty and retries on
+        // the next period instead of being silently dropped.
+        if self.last_window_save.elapsed() > Duration::from_secs(5) {
             self.last_window_save = Instant::now();
-            let _ = self.settings.save(&self.settings_path);
+            if let Some(rect) = outer {
+                let position = [rect.min.x, rect.min.y];
+                if window_position_changed(self.settings.window_position, position) {
+                    self.settings.window_position = Some(position);
+                    self.settings_dirty = true;
+                }
+            }
+            if self.settings_dirty && self.settings.save(&self.settings_path).is_ok() {
+                self.settings_dirty = false;
+            }
         }
         let visible_panel_metrics = if self.settings.mode == DisplayMode::Panel {
             self.visible_metrics(false).len()
@@ -998,7 +1087,13 @@ impl ResourcesApp {
         visuals.hyperlink_color = theme.accent_color();
         visuals.selection.bg_fill = with_alpha(theme.accent_color(), 0.18);
         visuals.selection.stroke = Stroke::new(1.0, theme.accent_color());
-        let radius = 6.0;
+        // The editor's corner-radius slider used to edit a value
+        // nothing read; the window radius was hardcoded.
+        let radius = if theme.corner_radius.is_finite() {
+            theme.corner_radius.clamp(0.0, 28.0)
+        } else {
+            6.0
+        };
         visuals.window_corner_radius = radius.into();
         visuals.menu_corner_radius = (radius * 0.75).into();
         visuals.window_stroke = Stroke::new(1.0, with_alpha(theme.muted_color(), 0.18));
@@ -1861,12 +1956,26 @@ impl ResourcesApp {
                             });
                         });
                         ui.separator();
-                        if ui.button(self.i18n.t("kill_process")).clicked() {
+                        // System processes and ResourcesMonitor itself
+                        // are never endable (the collector enforces the
+                        // same predicate); don't offer a confirm dialog
+                        // that can only fail — or kill the app.
+                        let endable = end_process_refusal(pid, std::process::id()).is_none();
+                        if ui
+                            .add_enabled(endable, egui::Button::new(self.i18n.t("kill_process")))
+                            .clicked()
+                        {
                             self.confirm =
                                 Some(ConfirmAction::KillProcess(pid, start_time, name.clone()));
                             ui.close();
                         }
-                        if ui.button(self.i18n.t("kill_process_tree")).clicked() {
+                        if ui
+                            .add_enabled(
+                                endable,
+                                egui::Button::new(self.i18n.t("kill_process_tree")),
+                            )
+                            .clicked()
+                        {
                             let descendants =
                                 process_tree_order(pid, &tree_index).len().saturating_sub(1);
                             self.confirm = Some(ConfirmAction::KillProcessTree(
@@ -1886,7 +1995,13 @@ impl ResourcesApp {
                         format_rate(process.disk_write_bytes_per_sec)
                     ));
                     ui.label(format_duration(process.run_time_secs));
-                    if ui.button(self.i18n.t("kill_process")).clicked() {
+                    if ui
+                        .add_enabled(
+                            end_process_refusal(process.pid, std::process::id()).is_none(),
+                            egui::Button::new(self.i18n.t("kill_process")),
+                        )
+                        .clicked()
+                    {
                         self.confirm = Some(ConfirmAction::KillProcess(
                             process.pid,
                             process.start_time,
@@ -1898,7 +2013,38 @@ impl ResourcesApp {
             });
     }
     fn history_ui(&mut self, ui: &mut egui::Ui) {
-        let history = self.history.state.history.clone();
+        // Never clone the whole history for a frame: it holds up to
+        // 100k points, and this page repaints several times a second,
+        // so the old clone (plus three full-length chart series and
+        // 100k line points per chart) burned megabytes of copying and
+        // tessellation per frame once a few days of samples piled up.
+        // Extract only what the frame draws: the selected point, the
+        // traffic rows, and peak-preserving downsampled series.
+        let history = &self.history.state.history;
+        let history_len = history.len();
+        // The replay index is remembered across frames, but the
+        // history can shrink under it: after a sleep/pause the next
+        // record prunes everything older than 7 days at once, and an
+        // index near the old end then points past the new end.
+        // Clamp instead of indexing blindly and panicking.
+        let replay_index = self
+            .replay_index
+            .map(|index| index.min(history_len.saturating_sub(1)));
+        let point = replay_index
+            .or_else(|| history_len.checked_sub(1))
+            .and_then(|index| history.get(index).cloned());
+        let cpu_series = downsample_series(history, |p| p.cpu_percent as f64);
+        let mem_series = downsample_series(history, |p| p.memory_percent as f64);
+        let net_series = downsample_series(history, |p| p.net_down_bps);
+        let traffic_rows: Vec<(String, u64, u64)> = self
+            .history
+            .state
+            .traffic
+            .iter()
+            .rev()
+            .take(31)
+            .map(|(day, traffic)| (day.clone(), traffic.download_bytes, traffic.upload_bytes))
+            .collect();
         ui.horizontal(|ui| {
             if ui.button(self.i18n.t("export_csv")).clicked() {
                 let path = self.data_dir.join("history-export.csv");
@@ -1912,66 +2058,52 @@ impl ResourcesApp {
             }
             ui.label(format!(
                 "{} {}",
-                history.len(),
+                history_len,
                 self.i18n.t("samples_retention")
             ));
         });
-        if !history.is_empty() {
-            let mut index = self.replay_index.unwrap_or(history.len() - 1);
+        if history_len > 0 {
+            let mut index = replay_index.unwrap_or(history_len - 1);
             if ui
-                .add(
-                    egui::Slider::new(&mut index, 0..=history.len() - 1)
-                        .text(self.i18n.t("replay")),
-                )
+                .add(egui::Slider::new(&mut index, 0..=history_len - 1).text(self.i18n.t("replay")))
                 .changed()
             {
                 self.replay_index = Some(index);
             }
-            let point = &history[index];
-            ui.label(format!(
-                "{} · CPU {:.1}% · MEM {:.1}% · GPU {}% · FPS {}",
-                chrono::DateTime::from_timestamp_millis(point.timestamp_unix_ms)
-                    .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-                    .unwrap_or_default(),
-                point.cpu_percent,
-                point.memory_percent,
-                opt_f32(point.gpu_percent, 1),
-                opt_f32(point.fps, 0)
-            ));
+            if let Some(point) = &point {
+                ui.label(format!(
+                    "{} · CPU {:.1}% · MEM {:.1}% · GPU {}% · FPS {}",
+                    chrono::DateTime::from_timestamp_millis(point.timestamp_unix_ms)
+                        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+                        .unwrap_or_default(),
+                    point.cpu_percent,
+                    point.memory_percent,
+                    opt_f32(point.gpu_percent, 1),
+                    opt_f32(point.fps, 0)
+                ));
+            }
         }
-        chart(
-            ui,
-            "CPU %",
-            &history
-                .iter()
-                .map(|p| p.cpu_percent as f64)
-                .collect::<Vec<_>>(),
-            100.0,
-            self.theme.accent_color(),
-        );
+        chart(ui, "CPU %", &cpu_series, 100.0, self.theme.accent_color());
         chart(
             ui,
             &format!("{} %", self.i18n.t("group_mem")),
-            &history
-                .iter()
-                .map(|p| p.memory_percent as f64)
-                .collect::<Vec<_>>(),
+            &mem_series,
             100.0,
             self.theme.safe_color(),
         );
         chart(
             ui,
             &format!("{} ↓ B/s", self.i18n.t("networks")),
-            &history.iter().map(|p| p.net_down_bps).collect::<Vec<_>>(),
+            &net_series,
             0.0,
             self.theme.warn_color(),
         );
         ui.label(RichText::new(self.i18n.t("traffic")).strong());
-        for (day, traffic) in self.history.state.traffic.iter().rev().take(31) {
+        for (day, download_bytes, upload_bytes) in &traffic_rows {
             ui.label(format!(
                 "{day} · ↓ {} · ↑ {}",
-                format_bytes(traffic.download_bytes),
-                format_bytes(traffic.upload_bytes)
+                format_bytes(*download_bytes),
+                format_bytes(*upload_bytes)
             ));
         }
     }
@@ -2034,6 +2166,22 @@ impl ResourcesApp {
         let refs: Vec<&std::path::Path> = plugin_dirs.iter().map(|p| p.as_path()).collect();
         // Re-reading templates here keeps the settings page in sync with files on disk.
         let engine = PluginEngine::load(&refs);
+        // A plugin file added since startup may declare secret
+        // inputs the startup registry does not know yet; union them
+        // in before any save below can persist their values. Union,
+        // not replace: values of a since-deleted template stay
+        // protected too.
+        self.settings
+            .secret_plugin_inputs
+            .extend(engine.secret_inputs());
+        // Invalid plugin files are listed with their error instead
+        // of silently vanishing from the list (guide lifecycle).
+        for error in &engine.load_errors {
+            ui.label(
+                RichText::new(format!("{}: {error}", self.i18n.t("plugin_invalid")))
+                    .color(self.theme.warn_color()),
+            );
+        }
         for template in engine.templates {
             ui.collapsing(
                 format!(
@@ -2059,16 +2207,10 @@ impl ResourcesApp {
                             .insert(template.id.clone(), enabled);
                         self.save_settings();
                     }
-                    let mut interval = self
-                        .settings
-                        .plugin_intervals
-                        .get(&template.id)
-                        .copied()
-                        .unwrap_or(if template.execution.interval == 0 {
-                            60
-                        } else {
-                            template.execution.interval
-                        });
+                    let mut interval = crate::plugins::effective_interval(
+                        &template,
+                        self.settings.plugin_intervals.get(&template.id).copied(),
+                    );
                     if ui
                         .add(
                             egui::DragValue::new(&mut interval)
@@ -2091,13 +2233,25 @@ impl ResourcesApp {
                             .entry(input.key.clone())
                             .or_insert_with(|| input.default.clone());
                         ui.horizontal(|ui| {
-                            ui.label(if input.label.is_empty() {
+                            let label = if input.label.is_empty() {
                                 &input.key
                             } else {
                                 &input.label
+                            };
+                            // Required inputs gate the fetch (the plugin
+                            // reports "not configured" until filled), so
+                            // mark them as such.
+                            ui.label(if input.required {
+                                format!("{label} *")
+                            } else {
+                                label.clone()
                             });
-                            if matches!(input.input_type.as_str(), "password" | "secret") {
-                                ui.add(egui::TextEdit::singleline(entry).password(true));
+                            if is_secret_input(input) {
+                                ui.add(
+                                    egui::TextEdit::singleline(entry)
+                                        .password(true)
+                                        .hint_text(&input.placeholder),
+                                );
                             } else if input.input_type == "select" && !input.options.is_empty() {
                                 egui::ComboBox::from_id_salt(format!(
                                     "{}-{}",
@@ -2110,9 +2264,14 @@ impl ResourcesApp {
                                     }
                                 });
                             } else {
-                                ui.text_edit_singleline(entry);
+                                ui.add(
+                                    egui::TextEdit::singleline(entry).hint_text(&input.placeholder),
+                                );
                             }
                         });
+                        if !input.help.is_empty() {
+                            ui.small(RichText::new(&input.help).color(self.theme.muted_color()));
+                        }
                     }
                     if ui.button(self.i18n.t("save")).clicked() {
                         self.save_settings();
@@ -2469,27 +2628,31 @@ impl ResourcesApp {
         ui.horizontal(|ui| {
             ui.label(self.i18n.t("load_warn_crit"));
             changed |= ui
-                .add(egui::DragValue::new(
-                    &mut self.settings.thresholds.load_warn,
-                ))
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.load_warn)
+                        .range(0.0..=100.0),
+                )
                 .changed();
             changed |= ui
-                .add(egui::DragValue::new(
-                    &mut self.settings.thresholds.load_crit,
-                ))
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.load_crit)
+                        .range(0.0..=100.0),
+                )
                 .changed();
         });
         ui.horizontal(|ui| {
             ui.label(self.i18n.t("temp_warn_crit"));
             changed |= ui
-                .add(egui::DragValue::new(
-                    &mut self.settings.thresholds.temp_warn,
-                ))
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.temp_warn)
+                        .range(0.0..=150.0),
+                )
                 .changed();
             changed |= ui
-                .add(egui::DragValue::new(
-                    &mut self.settings.thresholds.temp_crit,
-                ))
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.temp_crit)
+                        .range(0.0..=150.0),
+                )
                 .changed();
         });
         for rule in &mut self.settings.alert_rules {
@@ -2500,7 +2663,11 @@ impl ResourcesApp {
                 changed |= ui.add(egui::DragValue::new(&mut rule.threshold)).changed();
                 ui.label(self.i18n.t("for_duration"));
                 changed |= ui
-                    .add(egui::DragValue::new(&mut rule.duration_secs).suffix("s"))
+                    .add(
+                        egui::DragValue::new(&mut rule.duration_secs)
+                            .range(0..=7 * 24 * 60 * 60)
+                            .suffix("s"),
+                    )
                     .changed();
             });
         }
@@ -2588,12 +2755,11 @@ impl ResourcesApp {
                 egui::Slider::new(&mut theme.font_size, 10.0..=20.0).text(self.i18n.t("font_size")),
             )
             .changed();
-        if theme.name != self.theme.name
-            || theme.background != self.theme.background
-            || theme.panel != self.theme.panel
-            || theme.text != self.theme.text
-            || theme.accent != self.theme.accent
-        {
+        // Compare the whole theme: the old field list omitted
+        // muted/safe/warn/crit/bar colours and every slider, so
+        // those controls edited a clone that was then thrown away
+        // and snapped back without ever applying.
+        if theme != self.theme {
             self.theme = theme.clone();
             if let Some(existing) = self.themes.iter_mut().find(|t| t.name == theme.name) {
                 *existing = theme.clone();
@@ -2669,6 +2835,21 @@ impl ResourcesApp {
     }
 }
 
+/// (plugin id, input key) pairs declared as secret/password inputs
+/// across every plugin directory, for `Settings::secret_plugin_inputs`.
+/// Used at startup (including the save-on-startup in `main`, which
+/// runs before the app exists) so no save path can write a declared
+/// secret to settings.json just because its key is innocuously named.
+pub fn declared_secret_plugin_inputs(
+    config_dir: &std::path::Path,
+) -> std::collections::BTreeSet<(String, String)> {
+    let plugin_dirs: Vec<PathBuf> = asset_dirs(config_dir)
+        .iter()
+        .map(|d| d.join("plugins"))
+        .collect();
+    let refs: Vec<&std::path::Path> = plugin_dirs.iter().map(|p| p.as_path()).collect();
+    PluginEngine::load(&refs).secret_inputs()
+}
 fn asset_dirs(config_dir: &std::path::Path) -> Vec<PathBuf> {
     let mut dirs = vec![
         config_dir.to_path_buf(),
@@ -2786,6 +2967,35 @@ fn is_default_metric_label(metric: &crate::config::MetricConfig) -> bool {
             | ("sys.threads", "Threads")
             | ("sys.handles", "Handles")
     )
+}
+/// Upper bound on points handed to a history chart. The chart is at
+/// most a screen wide, so more points than this only cost copying
+/// and line tessellation every frame.
+const MAX_CHART_POINTS: usize = 720;
+
+/// Extract one metric series from the history, downsampled to at
+/// most [`MAX_CHART_POINTS`] points. Buckets keep their maximum, not
+/// a stride sample or an average: for a resource monitor the spikes
+/// are the story, and stride sampling silently drops a one-sample
+/// 100% CPU spike while averaging flattens it. Non-finite values
+/// (a sensor glitch recorded into history) become 0 instead of
+/// poisoning the bucket maximum and the chart scale.
+fn downsample_series(
+    history: &[crate::model::HistoryPoint],
+    value: impl Fn(&crate::model::HistoryPoint) -> f64,
+) -> Vec<f64> {
+    let sane = |point: &crate::model::HistoryPoint| {
+        let v = value(point);
+        if v.is_finite() { v } else { 0.0 }
+    };
+    if history.len() <= MAX_CHART_POINTS {
+        return history.iter().map(sane).collect();
+    }
+    let bucket = history.len().div_ceil(MAX_CHART_POINTS);
+    history
+        .chunks(bucket)
+        .map(|chunk| chunk.iter().map(sane).fold(f64::NEG_INFINITY, f64::max))
+        .collect()
 }
 fn chart(ui: &mut egui::Ui, label: &str, values: &[f64], fixed_max: f64, color: Color32) {
     ui.label(RichText::new(label).size(11.0));
@@ -3005,14 +3215,42 @@ fn create_tray(i18n: &I18n) -> Option<tray_icon::TrayIcon> {
 #[cfg(test)]
 mod app_tests {
     use super::{
-        DisplayMode, SNAPSHOT_QUEUE_CAPACITY, Settings, Snapshot, SnapshotQueue, Theme, Vec2,
-        clamped_window_position, egui, threshold_color, window_target,
+        DisplayMode, Duration, Instant, MAX_CHART_POINTS, SNAPSHOT_QUEUE_CAPACITY, Settings,
+        Snapshot, SnapshotQueue, Theme, Vec2, WEB_HISTORY_SYNC_INTERVAL, clamped_window_position,
+        downsample_series, egui, history_sync_due, threshold_color, window_position_changed,
+        window_target,
     };
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> egui::Rect {
         egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(width, height))
     }
 
+    #[test]
+    fn web_history_sync_is_throttled_but_pruning_is_immediate() {
+        let t0 = Instant::now();
+        // Never synced: due.
+        assert!(history_sync_due(None, t0, 0));
+        // Growing history inside the interval: not due, so the
+        // per-sample sync does not re-clone the whole history.
+        assert!(!history_sync_due(
+            Some((t0, 100)),
+            t0 + Duration::from_secs(1),
+            101
+        ));
+        // Interval elapsed: due.
+        assert!(history_sync_due(
+            Some((t0, 100)),
+            t0 + WEB_HISTORY_SYNC_INTERVAL,
+            115
+        ));
+        // Retention pruning shrank the history: due immediately,
+        // pruned points must not keep being served.
+        assert!(history_sync_due(
+            Some((t0, 100_000)),
+            t0 + Duration::from_secs(1),
+            10
+        ));
+    }
     #[test]
     fn clamp_to_screen_keeps_secondary_monitor_placement() {
         // Virtual screen spanning two 1920×1080 monitors: a panel on
@@ -3179,5 +3417,72 @@ mod app_tests {
         assert_eq!(color(50.0), theme.text_color());
         assert_eq!(color(15.0), theme.warn_color());
         assert_eq!(color(5.0), theme.crit_color());
+    }
+
+    #[test]
+    fn history_series_downsampling_bounds_points_and_keeps_spikes() {
+        let point = |cpu: f32| crate::model::HistoryPoint {
+            timestamp_unix_ms: 0,
+            cpu_percent: cpu,
+            cpu_temp_c: None,
+            gpu_percent: None,
+            gpu_temp_c: None,
+            memory_percent: 0.0,
+            disk_read_bps: 0.0,
+            disk_write_bps: 0.0,
+            net_down_bps: 0.0,
+            net_up_bps: 0.0,
+            fps: None,
+            battery_percent: None,
+        };
+        // Short histories pass through untouched.
+        let short: Vec<_> = [1.0, 2.0, 3.0].into_iter().map(point).collect();
+        assert_eq!(
+            downsample_series(&short, |p| p.cpu_percent as f64),
+            vec![1.0, 2.0, 3.0]
+        );
+        assert!(downsample_series(&[], |p| p.cpu_percent as f64).is_empty());
+        // A full 100k history is bounded for the chart, and a
+        // one-sample spike survives as its bucket maximum instead
+        // of being stride-sampled or averaged away.
+        let mut long: Vec<_> = (0..100_000).map(|_| point(10.0)).collect();
+        long[50_001] = point(100.0);
+        let series = downsample_series(&long, |p| p.cpu_percent as f64);
+        assert!(series.len() <= MAX_CHART_POINTS, "{}", series.len());
+        assert!(series.contains(&100.0), "spike lost: {series:?}");
+        // A non-finite glitch recorded into history must not poison
+        // the bucket maximum or the chart scale.
+        long[50_002] = point(f32::NAN);
+        let series = downsample_series(&long, |p| p.cpu_percent as f64);
+        assert!(series.iter().all(|v| v.is_finite()));
+        assert!(series.contains(&100.0));
+    }
+
+    #[test]
+    fn window_position_change_ignores_subpixel_jitter() {
+        // Nothing saved yet: always persist the first position.
+        assert!(window_position_changed(None, [100.0, 200.0]));
+        // Same spot, and DPI-scaling jitter around it: no write.
+        assert!(!window_position_changed(
+            Some([100.0, 200.0]),
+            [100.0, 200.0]
+        ));
+        assert!(!window_position_changed(
+            Some([100.0, 200.0]),
+            [100.4, 199.6]
+        ));
+        assert!(!window_position_changed(
+            Some([100.0, 200.0]),
+            [101.0, 201.0]
+        ));
+        // A real move on either axis counts.
+        assert!(window_position_changed(
+            Some([100.0, 200.0]),
+            [102.0, 200.0]
+        ));
+        assert!(window_position_changed(
+            Some([100.0, 200.0]),
+            [100.0, 150.0]
+        ));
     }
 }

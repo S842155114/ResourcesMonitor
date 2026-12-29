@@ -339,7 +339,24 @@ impl Snapshot {
     pub fn primary_network(&self) -> Option<&NetworkInfo> {
         self.networks.first()
     }
+    /// Numeric value of one metric, or `None` when unavailable.
+    ///
+    /// Non-finite readings count as unavailable, never as data.
+    /// They reach here more easily than expected: a plugin output
+    /// of `inf`, `NaN` or `1e999` parses as a perfectly good `f64`,
+    /// a sensor-bridge JSON number like `1e999` deserializes to
+    /// infinity, and a glitching sensor can report NaN. Letting one
+    /// through fired `>` alert rules with an infinite event value,
+    /// poisoned the panel's smoothed tile permanently (one NaN
+    /// sample makes every later smoothed value NaN until restart),
+    /// and left the spike detector comparing against a NaN
+    /// baseline. As `None` it takes the existing unavailable path
+    /// everywhere: tile shows `—`, sustained timers reset, spike
+    /// baselines drop.
     pub fn metric_value(&self, key: &str) -> Option<f64> {
+        self.raw_metric_value(key).filter(|v| v.is_finite())
+    }
+    fn raw_metric_value(&self, key: &str) -> Option<f64> {
         let gpu = self.primary_gpu();
         let disk = self.primary_disk();
         let net = self.primary_network();
@@ -408,31 +425,48 @@ pub struct HistoryPoint {
 }
 impl From<&Snapshot> for HistoryPoint {
     fn from(s: &Snapshot) -> Self {
+        // Non-finite readings must never reach the persisted
+        // history: serde_json writes NaN/infinity as `null`, and a
+        // `null` in a non-optional field (cpu_percent, the rates)
+        // makes the whole history.json fail to deserialize on the
+        // next start — one glitching sample would take the full
+        // 7 days of history with it. Optional fields degrade to
+        // unavailable; plain fields record 0 for that sample.
+        fn finite(v: Option<f32>) -> Option<f32> {
+            v.filter(|x| x.is_finite())
+        }
+        fn finite_or_zero(v: f64) -> f64 {
+            if v.is_finite() { v } else { 0.0 }
+        }
         Self {
             timestamp_unix_ms: s.timestamp_unix_ms,
-            cpu_percent: s.cpu.usage_percent,
-            cpu_temp_c: s.cpu.temperature_c,
-            gpu_percent: s.primary_gpu().and_then(|g| g.usage_percent),
-            gpu_temp_c: s.primary_gpu().and_then(|g| g.temperature_c),
-            memory_percent: s.memory.usage_percent(),
-            disk_read_bps: s
-                .primary_disk()
-                .map(|d| d.read_bytes_per_sec)
-                .unwrap_or(0.0),
-            disk_write_bps: s
-                .primary_disk()
-                .map(|d| d.write_bytes_per_sec)
-                .unwrap_or(0.0),
-            net_down_bps: s
-                .primary_network()
-                .map(|n| n.download_bytes_per_sec)
-                .unwrap_or(0.0),
-            net_up_bps: s
-                .primary_network()
-                .map(|n| n.upload_bytes_per_sec)
-                .unwrap_or(0.0),
-            fps: s.fps.available.then_some(s.fps.fps).flatten(),
-            battery_percent: s.battery.percent,
+            cpu_percent: finite(Some(s.cpu.usage_percent)).unwrap_or(0.0),
+            cpu_temp_c: finite(s.cpu.temperature_c),
+            gpu_percent: finite(s.primary_gpu().and_then(|g| g.usage_percent)),
+            gpu_temp_c: finite(s.primary_gpu().and_then(|g| g.temperature_c)),
+            memory_percent: finite(Some(s.memory.usage_percent())).unwrap_or(0.0),
+            disk_read_bps: finite_or_zero(
+                s.primary_disk()
+                    .map(|d| d.read_bytes_per_sec)
+                    .unwrap_or(0.0),
+            ),
+            disk_write_bps: finite_or_zero(
+                s.primary_disk()
+                    .map(|d| d.write_bytes_per_sec)
+                    .unwrap_or(0.0),
+            ),
+            net_down_bps: finite_or_zero(
+                s.primary_network()
+                    .map(|n| n.download_bytes_per_sec)
+                    .unwrap_or(0.0),
+            ),
+            net_up_bps: finite_or_zero(
+                s.primary_network()
+                    .map(|n| n.upload_bytes_per_sec)
+                    .unwrap_or(0.0),
+            ),
+            fps: finite(s.fps.available.then_some(s.fps.fps).flatten()),
+            battery_percent: finite(s.battery.percent),
         }
     }
 }
@@ -481,6 +515,67 @@ mod tests {
         assert_eq!(memory.commit_percent(), None);
         memory.commit_limit_bytes = None;
         assert_eq!(memory.commit_percent(), None);
+    }
+
+    #[test]
+    fn non_finite_metrics_are_unavailable_not_data() {
+        // Plugin outputs parse as f64, so "inf"/"NaN"/"1e999" used
+        // to come back as Some(inf/NaN): `>` alert rules fired on
+        // infinity and one NaN sample poisoned the panel smoothing
+        // for the rest of the run. They are unavailable instead.
+        let mut snap = Snapshot::default();
+        snap.cpu.usage_percent = f32::NAN;
+        snap.cpu.temperature_c = Some(f32::INFINITY);
+        snap.plugin_metrics
+            .insert("plugin.x.a".into(), "inf".into());
+        snap.plugin_metrics
+            .insert("plugin.x.b".into(), "NaN".into());
+        snap.plugin_metrics
+            .insert("plugin.x.c".into(), "1e999".into());
+        snap.plugin_metrics
+            .insert("plugin.x.d".into(), "42.5".into());
+        assert_eq!(snap.metric_value("cpu.load"), None);
+        assert_eq!(snap.metric_value("cpu.temp"), None);
+        assert_eq!(snap.metric_value("plugin.x.a"), None);
+        assert_eq!(snap.metric_value("plugin.x.b"), None);
+        assert_eq!(snap.metric_value("plugin.x.c"), None);
+        assert_eq!(snap.metric_value("plugin.x.d"), Some(42.5));
+    }
+
+    #[test]
+    fn history_point_never_persists_non_finite_values() {
+        // serde_json writes NaN/infinity as null; a null in a
+        // non-optional field makes the whole history.json
+        // unloadable next start. The recorded point must round-trip.
+        let mut snap = Snapshot::default();
+        snap.cpu.usage_percent = f32::NAN;
+        snap.cpu.temperature_c = Some(f32::INFINITY);
+        snap.disks.push(DiskInfo {
+            read_bytes_per_sec: f64::NAN,
+            write_bytes_per_sec: f64::INFINITY,
+            ..Default::default()
+        });
+        snap.networks.push(NetworkInfo {
+            download_bytes_per_sec: f64::NEG_INFINITY,
+            upload_bytes_per_sec: 1000.0,
+            ..Default::default()
+        });
+        snap.battery.percent = Some(f32::NAN);
+        let point = HistoryPoint::from(&snap);
+        assert_eq!(point.cpu_percent, 0.0);
+        assert_eq!(point.cpu_temp_c, None);
+        assert_eq!(point.disk_read_bps, 0.0);
+        assert_eq!(point.disk_write_bps, 0.0);
+        assert_eq!(point.net_down_bps, 0.0);
+        assert_eq!(point.net_up_bps, 1000.0);
+        assert_eq!(point.battery_percent, None);
+        let json = serde_json::to_string(&point).unwrap();
+        assert!(
+            !json.contains("null") || json.contains("\"cpu_temp_c\":null"),
+            "{json}"
+        );
+        let back: HistoryPoint = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.net_up_bps, 1000.0);
     }
 
     #[test]

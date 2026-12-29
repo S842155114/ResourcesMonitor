@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::ToSocketAddrs;
 use std::path::Path;
@@ -26,6 +26,13 @@ pub struct PluginMeta {
     pub author: String,
     #[serde(default)]
     pub description: String,
+    /// Declared as `refreshIntervalSeconds` in plugin JSON (see the
+    /// plugin guide and every bundled example: 300–1800 s). Without
+    /// the field serde silently dropped it and every plugin polled
+    /// at the 60 s fallback, so the bundled GitHub/weather plugins
+    /// hit their APIs 15–30x more often than declared.
+    #[serde(default, alias = "refreshIntervalSeconds")]
+    pub refresh_interval_seconds: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginInput {
@@ -38,6 +45,17 @@ pub struct PluginInput {
     pub default: String,
     #[serde(default)]
     pub placeholder: String,
+    /// Declared in plugin JSON (guide: a required input left unset
+    /// means "not configured" instead of fetching). Without the
+    /// field serde silently dropped it, so enabling the bundled
+    /// weather/universal-api plugins before filling them in fetched
+    /// an empty URL — and a required secret, session-only by design,
+    /// kept hitting its endpoint unauthenticated after every restart
+    /// until re-entered.
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub help: String,
     #[serde(default)]
     pub scope: String,
     #[serde(default)]
@@ -45,6 +63,14 @@ pub struct PluginInput {
 }
 fn default_input_type() -> String {
     "text".into()
+}
+/// Whether a declared input is a credential: masked in the UI and
+/// session-only (never written to settings.json), whatever its key
+/// is named. Case-insensitive so a template declaring `Secret` does
+/// not silently downgrade to a plain, persisted text field.
+pub fn is_secret_input(input: &PluginInput) -> bool {
+    input.input_type.eq_ignore_ascii_case("secret")
+        || input.input_type.eq_ignore_ascii_case("password")
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Execution {
@@ -68,7 +94,11 @@ pub struct Execution {
     pub process: Vec<ProcessStep>,
     #[serde(default, alias = "responseType")]
     pub response_format: String,
-    #[serde(default)]
+    /// Declared as `timeoutSeconds` in plugin JSON (see the plugin
+    /// guide and every bundled example). Without the alias serde
+    /// silently dropped the value and every fetch used the hardcoded
+    /// 10 s, so a plugin asking for 2 s or 25 s got neither.
+    #[serde(default, alias = "timeoutSeconds")]
     pub timeout_seconds: u64,
 }
 fn default_method() -> String {
@@ -99,6 +129,9 @@ pub struct PluginStep {
     pub proxy: String,
     #[serde(default)]
     pub cache_minutes: u64,
+    /// Per-step override; 0 inherits the execution-level timeout.
+    #[serde(default, alias = "timeoutSeconds")]
+    pub timeout_seconds: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProcessStep {
@@ -120,6 +153,14 @@ pub struct PluginOutput {
     pub label: String,
     #[serde(default)]
     pub short_label: String,
+    /// Declared as `format` in plugin JSON: a value kind (`text`,
+    /// `number`, `bytes`, `percent`, `duration`, `date`), not a
+    /// template. Without the field serde silently dropped it — and
+    /// `unit` below was parsed but never rendered — so the bundled
+    /// weather plugin showed a bare `21.5` with no °C and humidity
+    /// with no %, and GitHub star counts got no thousands grouping.
+    #[serde(default, rename = "format")]
+    pub format_kind: String,
     #[serde(default)]
     pub format_val: String,
     #[serde(default)]
@@ -142,6 +183,13 @@ pub struct PluginResult {
 
 pub struct PluginEngine {
     pub templates: Vec<PluginTemplate>,
+    /// One entry per plugin file that failed to load (`name.json:
+    /// reason`), shown in Settings. Loading used to swallow every
+    /// read/parse failure, so a typo in a hand-written plugin made
+    /// it silently vanish from the list with no hint why — despite
+    /// the guide promising invalid files are listed with their
+    /// validation error and not executed.
+    pub load_errors: Vec<String>,
     last_run: BTreeMap<String, Instant>,
     /// Response cache keyed by a hash of the fully rendered request,
     /// storing the expiry instant (not the fetch time): a hit must not
@@ -150,33 +198,108 @@ pub struct PluginEngine {
     cache: BTreeMap<u64, (Instant, String)>,
     pub results: BTreeMap<String, PluginResult>,
 }
+/// Reject declarations that parse but can never work, at load time
+/// instead of as a poll error the user only sees after enabling the
+/// plugin (or, for an empty chain, never: it silently produced
+/// fallbacks). Deliberately conservative — only shapes the guide
+/// already forbids.
+fn validate_template(template: &PluginTemplate) -> Result<(), String> {
+    if template.id.trim().is_empty() {
+        return Err("missing plugin id".into());
+    }
+    match template.execution.kind.as_str() {
+        "http" | "api_json" | "api_text" => {
+            if template.execution.url.trim().is_empty() {
+                return Err(format!(
+                    "execution type {} needs a url",
+                    template.execution.kind
+                ));
+            }
+        }
+        "chain" => {
+            if template.execution.steps.is_empty() {
+                return Err("chain execution has no steps".into());
+            }
+            if let Some(step) = template
+                .execution
+                .steps
+                .iter()
+                .find(|step| step.url.trim().is_empty())
+            {
+                return Err(format!("chain step {:?} needs a url", step.id));
+            }
+        }
+        other => return Err(format!("unsupported execution type: {other}")),
+    }
+    Ok(())
+}
 impl PluginEngine {
     pub fn load(dirs: &[&Path]) -> Self {
         let mut templates: Vec<PluginTemplate> = Vec::new();
+        let mut load_errors: Vec<String> = Vec::new();
         for dir in dirs {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|s| s.to_str()) == Some("json")
-                        && let Ok(text) = std::fs::read_to_string(&path)
-                        && let Ok(template) = serde_json::from_str::<PluginTemplate>(&text)
-                    {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            // Sort for a stable error list; read_dir order is
+            // filesystem-dependent.
+            let mut paths: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("json"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let template = std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| {
+                        serde_json::from_str::<PluginTemplate>(&text).map_err(|e| e.to_string())
+                    })
+                    .and_then(|template| validate_template(&template).map(|()| template));
+                match template {
+                    Ok(template) => {
                         if let Some(existing) = templates.iter_mut().find(|t| t.id == template.id) {
                             *existing = template;
                         } else {
                             templates.push(template);
                         }
                     }
+                    // Cap the list so a folder full of unrelated JSON
+                    // cannot flood the settings page.
+                    Err(e) if load_errors.len() < 50 => {
+                        load_errors.push(format!("{name}: {e}"));
+                    }
+                    Err(_) => {}
                 }
             }
         }
         templates.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         Self {
             templates,
+            load_errors,
             last_run: BTreeMap::new(),
             cache: BTreeMap::new(),
             results: BTreeMap::new(),
         }
+    }
+    /// (plugin id, input key) pairs declared as secret/password
+    /// inputs, for `Settings::secret_plugin_inputs`: the save path
+    /// strips exactly these values from settings.json.
+    pub fn secret_inputs(&self) -> BTreeSet<(String, String)> {
+        self.templates
+            .iter()
+            .flat_map(|template| {
+                template
+                    .inputs
+                    .iter()
+                    .filter(|input| is_secret_input(input))
+                    .map(|input| (template.id.clone(), input.key.clone()))
+            })
+            .collect()
     }
     pub fn poll(
         &mut self,
@@ -187,17 +310,39 @@ impl PluginEngine {
         let mut metrics = BTreeMap::new();
         for template in self.templates.clone() {
             if !enabled.get(&template.id).copied().unwrap_or(false) {
+                // Drop the stale result too: the caller surfaces every
+                // result's error as a warning, so a plugin disabled
+                // after a failure kept warning forever.
+                self.results.remove(&template.id);
                 continue;
             }
-            let interval = intervals
-                .get(&template.id)
-                .copied()
-                .unwrap_or(if template.execution.interval == 0 {
-                    60
-                } else {
-                    template.execution.interval
-                })
-                .clamp(5, 86400);
+            let mut vars: BTreeMap<String, String> = template
+                .inputs
+                .iter()
+                .map(|i| (i.key.clone(), i.default.clone()))
+                .collect();
+            if let Some(user) = inputs.get(&template.id) {
+                vars.extend(user.clone());
+            }
+            let missing = missing_required_inputs(&template, &vars);
+            if !missing.is_empty() {
+                // Not configured: report it and do not fetch (and do
+                // not arm `last_run`, so filling the input in takes
+                // effect on the next sample instead of after a full
+                // poll interval).
+                self.results.insert(
+                    template.id.clone(),
+                    PluginResult {
+                        error: Some(format!(
+                            "not configured: missing required input(s): {}",
+                            missing.join(", ")
+                        )),
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
+            let interval = effective_interval(&template, intervals.get(&template.id).copied());
             let due = self
                 .last_run
                 .get(&template.id)
@@ -205,14 +350,6 @@ impl PluginEngine {
                 .unwrap_or(true);
             if due {
                 self.last_run.insert(template.id.clone(), Instant::now());
-                let mut vars: BTreeMap<String, String> = template
-                    .inputs
-                    .iter()
-                    .map(|i| (i.key.clone(), i.default.clone()))
-                    .collect();
-                if let Some(user) = inputs.get(&template.id) {
-                    vars.extend(user.clone());
-                }
                 for (key, value) in vars.clone() {
                     vars.insert(format!("input.{key}"), value);
                 }
@@ -234,14 +371,33 @@ impl PluginEngine {
         let result = (|| -> Result<(), String> {
             match template.execution.kind.as_str() {
                 "api_json" | "api_text" | "http" => {
+                    let response_format = if template.execution.kind == "api_text" {
+                        "text".to_string()
+                    } else {
+                        template.execution.response_format.clone()
+                    };
                     let mut extract = template.execution.extract.clone();
+                    // Extracts derived from declared outputs are
+                    // optional per output: the guide promises a path
+                    // that does not resolve shows that output's
+                    // fallback while the others still render. They
+                    // used to go through the strict path, so one
+                    // missing field (e.g. universal-api's
+                    // `$.data.value` on an API without it) failed the
+                    // whole plugin and no output rendered at all.
+                    // An explicit `extract` map stays strict: later
+                    // process steps may depend on those variables.
+                    let mut optional_extract = BTreeSet::new();
                     if extract.is_empty() {
                         for output in &template.outputs {
                             if !output.path.is_empty() {
-                                extract.insert(
-                                    output.key.clone(),
-                                    output.path.trim_start_matches("$.").to_string(),
-                                );
+                                extract.insert(output.key.clone(), output.path.clone());
+                                optional_extract.insert(output.key.clone());
+                            } else if response_format == "text" {
+                                // Guide: a text output without a path
+                                // shows the whole body (trimmed).
+                                extract.insert(output.key.clone(), "$".into());
+                                optional_extract.insert(output.key.clone());
                             }
                         }
                     }
@@ -253,19 +409,22 @@ impl PluginEngine {
                         body: template.execution.body.clone(),
                         extract,
                         process: template.execution.process.clone(),
-                        response_format: if template.execution.kind == "api_text" {
-                            "text".into()
-                        } else {
-                            template.execution.response_format.clone()
-                        },
+                        response_format,
                         continue_on_error: false,
                         skip_if_set: String::new(),
                         proxy: String::new(),
                         cache_minutes: 0,
+                        timeout_seconds: template.execution.timeout_seconds,
                     };
-                    self.run_step(&step, &mut vars)?;
+                    self.run_step(
+                        &step,
+                        &mut vars,
+                        template.execution.timeout_seconds,
+                        &optional_extract,
+                    )?;
                 }
                 "chain" => {
+                    let no_optional = BTreeSet::new();
                     for step in &template.execution.steps {
                         if !step.skip_if_set.is_empty()
                             && vars
@@ -276,7 +435,12 @@ impl PluginEngine {
                             continue;
                         }
                         let before = vars.clone();
-                        if let Err(e) = self.run_step(step, &mut vars) {
+                        if let Err(e) = self.run_step(
+                            step,
+                            &mut vars,
+                            template.execution.timeout_seconds,
+                            &no_optional,
+                        ) {
                             if step.continue_on_error {
                                 vars = before;
                             } else {
@@ -297,13 +461,7 @@ impl PluginEngine {
         match result {
             Ok(()) => {
                 for item in &template.outputs {
-                    let raw = if item.format_val.is_empty() {
-                        vars.get(&item.key)
-                            .cloned()
-                            .unwrap_or_else(|| item.fallback.clone())
-                    } else {
-                        render_template(&item.format_val, &vars)
-                    };
+                    let raw = render_plugin_output(item, &vars);
                     let key = format!("plugin.{}.{}", template.id, item.key);
                     output.metrics.insert(key.clone(), raw);
                     output.labels.insert(
@@ -324,6 +482,8 @@ impl PluginEngine {
         &mut self,
         step: &PluginStep,
         vars: &mut BTreeMap<String, String>,
+        execution_timeout_seconds: u64,
+        optional_extract: &BTreeSet<String>,
     ) -> Result<(), String> {
         let url = render_template(&step.url, vars);
         let cache_key = request_cache_key(step, &url, vars);
@@ -335,7 +495,8 @@ impl PluginEngine {
         let text = match cached {
             Some(text) => text,
             None => {
-                let text = fetch(step, &url, vars)?;
+                let timeout = effective_timeout(step.timeout_seconds, execution_timeout_seconds);
+                let text = fetch(step, &url, vars, timeout)?;
                 if step.cache_minutes > 0 {
                     // Only a real fetch (re)arms the expiry. Storing on
                     // every hit — the previous behaviour — refreshed
@@ -355,28 +516,7 @@ impl PluginEngine {
                 text
             }
         };
-        let mut extracted = BTreeMap::new();
-        if step.response_format == "text" {
-            for (key, path) in &step.extract {
-                extracted.insert(
-                    key.clone(),
-                    if path == "$" {
-                        text.clone()
-                    } else {
-                        return Err("text response only supports $ extract".into());
-                    },
-                );
-            }
-        } else {
-            let json: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| format!("invalid JSON response: {e}"))?;
-            for (key, path) in &step.extract {
-                let rendered_path = render_template(path, vars);
-                let value = extract_json(&json, &rendered_path)
-                    .ok_or_else(|| format!("extract path not found: {rendered_path}"))?;
-                extracted.insert(key.clone(), value_to_string(&value));
-            }
-        }
+        let extracted = extract_step_values(step, &text, vars, optional_extract)?;
         vars.extend(extracted);
         for process in &step.process {
             apply_process(process, vars)?;
@@ -384,6 +524,230 @@ impl PluginEngine {
         Ok(())
     }
 }
+/// Resolve one step's extracts against its response body.
+///
+/// Keys in `optional_extract` come from declared outputs (see
+/// `execute`): a path that does not resolve, or resolves to JSON
+/// `null`, leaves the key unset so that output renders its fallback
+/// instead of failing every output of the plugin. Explicit extract
+/// keys stay strict — a missing one is an error, because process
+/// steps and later chain steps may build on the variable. A `null`
+/// explicit extract still yields the empty string, as before.
+fn extract_step_values(
+    step: &PluginStep,
+    text: &str,
+    vars: &BTreeMap<String, String>,
+    optional_extract: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut extracted = BTreeMap::new();
+    if step.response_format == "text" {
+        for (key, path) in &step.extract {
+            if path == "$" {
+                // An output showing the whole body gets it trimmed
+                // (per the guide); an explicit extract keeps the
+                // body verbatim for process steps. An empty body
+                // leaves an output unset so it shows its fallback.
+                if optional_extract.contains(key) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        extracted.insert(key.clone(), trimmed.to_string());
+                    }
+                } else {
+                    extracted.insert(key.clone(), text.to_string());
+                }
+            } else if !optional_extract.contains(key) {
+                return Err("text response only supports $ extract".into());
+            }
+        }
+    } else {
+        let json: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("invalid JSON response: {e}"))?;
+        for (key, path) in &step.extract {
+            let rendered_path = render_template(path, vars);
+            match extract_json(&json, &rendered_path) {
+                Some(serde_json::Value::Null) if optional_extract.contains(key) => {}
+                Some(value) => {
+                    extracted.insert(key.clone(), value_to_string(&value));
+                }
+                None if optional_extract.contains(key) => {}
+                None => {
+                    return Err(format!("extract path not found: {rendered_path}"));
+                }
+            }
+        }
+    }
+    Ok(extracted)
+}
+
+/// Render one declared output. A missing or empty value (the path
+/// did not resolve, was `null`, or the template rendered empty)
+/// shows the declared `fallback`, or `—` when none was declared —
+/// the guide's default, which the old code rendered as a blank.
+/// A `format_val` template is rendered verbatim (its author controls
+/// the text); otherwise the declared `format` kind formats the value
+/// and the declared `unit` is appended — both used to be dropped, so
+/// a temperature showed as a bare number with no °C.
+fn render_plugin_output(item: &PluginOutput, vars: &BTreeMap<String, String>) -> String {
+    let fallback = || {
+        if item.fallback.is_empty() {
+            "—".to_string()
+        } else {
+            item.fallback.clone()
+        }
+    };
+    if !item.format_val.is_empty() {
+        let rendered = render_template(&item.format_val, vars);
+        return if rendered.trim().is_empty() {
+            fallback()
+        } else {
+            rendered
+        };
+    }
+    let raw = vars.get(&item.key).map(|v| v.trim()).unwrap_or("");
+    if raw.is_empty() {
+        return fallback();
+    }
+    let kind = item.format_kind.trim().to_ascii_lowercase();
+    let mut rendered = format_output_value(&kind, raw);
+    let unit = item.unit.trim();
+    // `bytes`/`duration` already carry their own unit, and a value
+    // that already ends with the declared unit must not gain it twice
+    // (percent humidity extracted as "65%" plus unit "%").
+    if !unit.is_empty() && kind != "bytes" && kind != "duration" && !rendered.ends_with(unit) {
+        if unit.starts_with('°') || unit.starts_with('%') {
+            rendered.push_str(unit);
+        } else {
+            rendered.push(' ');
+            rendered.push_str(unit);
+        }
+    }
+    rendered
+}
+
+/// Format one extracted value by its declared `format` kind. A value
+/// that does not parse as the declared kind (a "number" output whose
+/// API started returning "N/A") is shown verbatim rather than hidden.
+fn format_output_value(kind: &str, raw: &str) -> String {
+    match kind {
+        "number" => group_number(raw).unwrap_or_else(|| raw.to_string()),
+        "percent" => {
+            if raw.ends_with('%') {
+                raw.to_string()
+            } else if let Some(grouped) = group_number(raw) {
+                format!("{grouped}%")
+            } else {
+                raw.to_string()
+            }
+        }
+        "bytes" => parse_non_negative(raw)
+            .map(|v| crate::util::format_bytes(v.round() as u64))
+            .unwrap_or_else(|| raw.to_string()),
+        "duration" => parse_non_negative(raw)
+            .map(|v| crate::util::format_duration(v.round() as u64))
+            .unwrap_or_else(|| raw.to_string()),
+        "date" => format_date_value(raw).unwrap_or_else(|| raw.to_string()),
+        _ => raw.to_string(),
+    }
+}
+
+fn parse_non_negative(raw: &str) -> Option<f64> {
+    raw.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Thousands-group a plain decimal (`1234567.5` → `1,234,567.5`),
+/// preserving the declared fractional digits. Exponent notation that
+/// is integral (`1e6`) groups as the integer it denotes.
+fn group_number(raw: &str) -> Option<String> {
+    let value: f64 = raw.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let (sign, digits) = match raw.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", raw.strip_prefix('+').unwrap_or(raw)),
+    };
+    let (int_part, frac_part) = match digits.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (digits, None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        // Exponent or other notation: only an integral value within
+        // exact-integer range can be grouped faithfully.
+        if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+            return group_number(&format!("{}", value as i64));
+        }
+        return None;
+    }
+    if let Some(frac) = frac_part
+        && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (i, ch) in int_part.chars().enumerate() {
+        if i > 0 && (int_part.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    match frac_part {
+        Some(frac) => Some(format!("{sign}{grouped}.{frac}")),
+        None => Some(format!("{sign}{grouped}")),
+    }
+}
+
+/// Render a `date` output readably: an ISO timestamp
+/// (`2026-12-28T06:42:44Z`, GitHub's `pushed_at`) as
+/// `2026-12-28 06:42`, a bare date unchanged, and an epoch-seconds
+/// (or milliseconds) integer as its UTC date/time. Anything else is
+/// left for the caller to show verbatim.
+fn format_date_value(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let digit = |i: usize| bytes.get(i).is_some_and(|b| b.is_ascii_digit());
+    if bytes.len() >= 10
+        && [0, 1, 2, 3, 5, 6, 8, 9].iter().all(|&i| digit(i))
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+    {
+        if bytes.len() == 10 {
+            return Some(raw.to_string());
+        }
+        if (bytes[10] == b'T' || bytes[10] == b' ')
+            && bytes.len() >= 16
+            && [11, 12, 14, 15].iter().all(|&i| digit(i))
+            && bytes[13] == b':'
+        {
+            return Some(format!("{} {}", &raw[..10], &raw[11..16]));
+        }
+        return None;
+    }
+    let epoch: i64 = raw.parse().ok()?;
+    let secs = match raw.trim_start_matches('-').len() {
+        10 => epoch,
+        13 => epoch / 1000,
+        _ => return None,
+    };
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm), proleptic Gregorian.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        tod / 3600,
+        (tod % 3600) / 60
+    ))
+}
+
 /// Identity of one rendered plugin request for the response cache.
 ///
 /// The key covers the method, rendered URL, rendered body and rendered
@@ -431,21 +795,95 @@ fn cache_store(
     cache.insert(key, (now + ttl, text));
 }
 
-fn fetch(step: &PluginStep, url: &str, vars: &BTreeMap<String, String>) -> Result<String, String> {
+/// Labels of required inputs with no usable value (defaults count,
+/// whitespace does not). The declaration used to be dropped by serde
+/// — `PluginInput` had no `required` field — so a plugin enabled
+/// before its required endpoint/key was filled in fetched anyway:
+/// an empty URL for the bundled weather/universal-api templates, or
+/// the real endpoint with an empty credential header after a restart
+/// cleared the session-only secret.
+fn missing_required_inputs<'a>(
+    template: &'a PluginTemplate,
+    vars: &BTreeMap<String, String>,
+) -> Vec<&'a str> {
+    template
+        .inputs
+        .iter()
+        .filter(|input| {
+            input.required
+                && vars
+                    .get(&input.key)
+                    .map(|value| value.trim().is_empty())
+                    .unwrap_or(true)
+        })
+        .map(|input| {
+            if input.label.is_empty() {
+                input.key.as_str()
+            } else {
+                input.label.as_str()
+            }
+        })
+        .collect()
+}
+
+/// Poll interval for one plugin: the user's Settings override wins,
+/// then the execution block's `interval`, then the declared
+/// `meta.refreshIntervalSeconds`, then the 60 s fallback; clamped to
+/// the same 5 s–1 day range the Settings control offers. The meta
+/// declaration used to be dropped by serde (no such field), so every
+/// bundled plugin — declaring 300–1800 s — actually polled every
+/// 60 s, burning API quota (and, for keyless endpoints, goodwill)
+/// far faster than its author declared.
+pub fn effective_interval(template: &PluginTemplate, user_override: Option<u64>) -> u64 {
+    let declared = if template.execution.interval > 0 {
+        template.execution.interval
+    } else {
+        template.meta.refresh_interval_seconds
+    };
+    user_override
+        .unwrap_or(if declared == 0 { 60 } else { declared })
+        .clamp(5, 86400)
+}
+
+/// Timeout for one plugin step: the step's own declaration wins,
+/// then the execution-level one, then the 10 s default; the host
+/// caps it at 30 s (per the plugin guide) so a declaration cannot
+/// pin the collector thread on a hung endpoint. Previously the
+/// declared `timeoutSeconds` never reached the fetch at all — the
+/// serde field had no camelCase alias and the agent hardcoded 10 s.
+fn effective_timeout(step_seconds: u64, execution_seconds: u64) -> Duration {
+    let declared = if step_seconds > 0 {
+        step_seconds
+    } else {
+        execution_seconds
+    };
+    Duration::from_secs(if declared == 0 {
+        10
+    } else {
+        declared.clamp(1, 30)
+    })
+}
+
+fn fetch(
+    step: &PluginStep,
+    url: &str,
+    vars: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<String, String> {
     // Redirects are followed manually (max_redirects(0)) so every hop
     // goes through validate_public_url again. Letting ureq follow them
     // internally would let a public plugin URL 302 straight into
     // localhost / the LAN, defeating the SSRF guard below.
-    let mut builder = ureq::Agent::config_builder()
-        .tls_config(crate::util::tls_config())
-        .timeout_global(Some(Duration::from_secs(10)))
-        .max_redirects(0);
-    if !step.proxy.trim().is_empty() {
+    let proxy = if step.proxy.trim().is_empty() {
+        None
+    } else {
         let proxy = render_template(&step.proxy, vars);
-        let proxy = ureq::Proxy::new(&proxy).map_err(|e| e.to_string())?;
-        builder = builder.proxy(Some(proxy));
-    }
-    let agent: ureq::Agent = builder.build().into();
+        Some(ureq::Proxy::new(&proxy).map_err(|e| e.to_string())?)
+    };
+    // One deadline for the whole step, redirects included: giving
+    // each hop a fresh timeout would let a chain of slow redirects
+    // hold the step for four times the declared budget.
+    let deadline = Instant::now() + timeout;
     let mut method = step.method.to_uppercase();
     let mut body = render_template(&step.body, vars);
     let mut headers: Vec<(String, String)> = step
@@ -457,6 +895,18 @@ fn fetch(step: &PluginStep, url: &str, vars: &BTreeMap<String, String>) -> Resul
     let mut current = url.to_string();
     for hop in 0..=3 {
         validate_public_url(&current)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| format!("plugin request timed out after {}s", timeout.as_secs()))?;
+        let mut builder = ureq::Agent::config_builder()
+            .tls_config(crate::util::tls_config())
+            .timeout_global(Some(remaining))
+            .max_redirects(0);
+        if let Some(proxy) = &proxy {
+            builder = builder.proxy(Some(proxy.clone()));
+        }
+        let agent: ureq::Agent = builder.build().into();
         let mut response = match method.as_str() {
             "GET" | "DELETE" => {
                 let mut request = if method == "GET" {
@@ -671,27 +1121,69 @@ pub fn render_template(template: &str, vars: &BTreeMap<String, String>) -> Strin
     out.push_str(rest);
     out
 }
+/// Resolve a plugin extract path (`a.b[0]`, `$.a.b`, `matrix[1][2]`,
+/// `[0][1]`) against a JSON response.
+///
+/// The previous parser split on `.` and then looked for a single
+/// `[...]` per segment — truncating the segment at the first `[` —
+/// so a nested-array path like `matrix[1][2]` silently returned the
+/// whole row `matrix[1]` (stringified into the metric) instead of
+/// the element, and trailing junk (`a[0]junk`, `a.`) was ignored
+/// rather than reported. A `$.` prefix, the spelling every bundled
+/// plugin uses for output paths, also failed here when written in an
+/// `extract` map. Malformed paths now return `None`, which the
+/// caller surfaces as "extract path not found" instead of showing a
+/// wrong value. The walk borrows instead of cloning each subtree on
+/// the way down (responses may be up to 2 MiB).
 pub fn extract_json(value: &serde_json::Value, path: &str) -> Option<serde_json::Value> {
-    if path == "$" || path.is_empty() {
+    let mut rest = path.trim();
+    if rest.is_empty() || rest == "$" {
         return Some(value.clone());
     }
-    let mut current = value.clone();
-    for part in path.split('.') {
-        let mut name = part;
-        let mut indexes = Vec::new();
-        while let Some(start) = name.find('[') {
-            let end = name.find(']')?;
-            indexes.push(name[start + 1..end].parse::<usize>().ok()?);
-            name = &name[..start];
-        }
-        if !name.is_empty() {
-            current = current.get(name)?.clone();
-        }
-        for index in indexes {
-            current = current.get(index)?.clone();
+    if let Some(stripped) = rest.strip_prefix('$') {
+        // `$.a` and `$[0]` address the root; `$a` is not a path.
+        if let Some(after_dot) = stripped.strip_prefix('.') {
+            if after_dot.is_empty() || after_dot.starts_with(['.', '[']) {
+                return None;
+            }
+            rest = after_dot;
+        } else if stripped.starts_with('[') {
+            rest = stripped;
+        } else {
+            return None;
         }
     }
-    Some(current)
+    let mut current = value;
+    let mut first = true;
+    while !rest.is_empty() {
+        if !first && let Some(stripped) = rest.strip_prefix('.') {
+            // A dot must be followed by a name: `a.` and `a..b` are
+            // malformed, not aliases for `a` / `a.b`.
+            if stripped.is_empty() || stripped.starts_with(['.', '[']) {
+                return None;
+            }
+            rest = stripped;
+        } else if !first && !rest.starts_with('[') {
+            // Segments are joined by `.` or `[`: `a[0]junk` used to
+            // drop the junk and return `a[0]`.
+            return None;
+        }
+        first = false;
+        if let Some(stripped) = rest.strip_prefix('[') {
+            let end = stripped.find(']')?;
+            let index: usize = stripped[..end].parse().ok()?;
+            current = current.get(index)?;
+            rest = &stripped[end + 1..];
+        } else {
+            let end = rest.find(['.', '[', ']']).unwrap_or(rest.len());
+            if end == 0 {
+                return None;
+            }
+            current = current.get(&rest[..end])?;
+            rest = &rest[end..];
+        }
+    }
+    Some(current.clone())
 }
 fn value_to_string(value: &serde_json::Value) -> String {
     match value {
@@ -748,6 +1240,38 @@ mod tests {
         let json = serde_json::json!({"a":[{"b":3}]});
         assert_eq!(extract_json(&json, "a[0].b").unwrap(), 3);
         assert!(validate_public_url("http://127.0.0.1/x").is_err());
+    }
+    #[test]
+    fn extract_json_nested_indexes_and_malformed_paths() {
+        let json = serde_json::json!({"matrix": [[1, 2], [3, 4]], "a": [{"b": 3}]});
+        // Consecutive indexes address nested arrays. The old parser
+        // kept only the first `[...]` per dot-segment, so
+        // `matrix[1][0]` returned the whole row `[3, 4]`.
+        assert_eq!(extract_json(&json, "matrix[1][0]").unwrap(), 3);
+        assert_eq!(extract_json(&json, "a[0].b").unwrap(), 3);
+        // The `$.` spelling bundled plugins use for output paths works
+        // in extract maps too, as does a root index.
+        assert_eq!(extract_json(&json, "$.matrix[0][1]").unwrap(), 2);
+        let rows = serde_json::json!([[1, 2], [3, 4]]);
+        assert_eq!(extract_json(&rows, "[1][1]").unwrap(), 4);
+        assert_eq!(extract_json(&rows, "$[0][0]").unwrap(), 1);
+        assert_eq!(extract_json(&json, "$").unwrap(), json);
+        // Malformed paths fail instead of silently returning a
+        // neighbouring value.
+        for bad in [
+            "matrix[1]junk",
+            "matrix.",
+            "matrix..length",
+            ".matrix",
+            "matrix[]",
+            "matrix[-1]",
+            "matrix[1",
+            "$matrix",
+        ] {
+            assert_eq!(extract_json(&json, bad), None, "{bad} must not resolve");
+        }
+        assert_eq!(extract_json(&json, "matrix[9][0]"), None);
+        assert_eq!(extract_json(&json, "missing"), None);
     }
     #[test]
     fn blocked_ip_classification() {
@@ -839,6 +1363,7 @@ mod tests {
             skip_if_set: String::new(),
             proxy: String::new(),
             cache_minutes: 30,
+            timeout_seconds: 0,
         };
         let vars = |token: &str, city: &str| {
             BTreeMap::from([
@@ -929,5 +1454,403 @@ mod tests {
                 "redirect to {target} must not carry credentials"
             );
         }
+    }
+
+    #[test]
+    fn declared_refresh_interval_is_parsed_and_honored() {
+        // Every bundled plugin declares `meta.refreshIntervalSeconds`
+        // (600 s public-ip, 900 s github-repo, 1800 s weather). It
+        // used to be dropped by serde — PluginMeta had no such field
+        // — and poll fell back to 60 s for all of them.
+        let template: PluginTemplate = serde_json::from_str(
+            r#"{"id":"t","meta":{"name":"T","refreshIntervalSeconds":900},"execution":{"type":"http","url":"https://example.com"},"outputs":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(template.meta.refresh_interval_seconds, 900);
+        assert_eq!(effective_interval(&template, None), 900);
+        // The user's Settings override still wins over the declaration.
+        assert_eq!(effective_interval(&template, Some(120)), 120);
+        // An execution-block interval wins over the meta declaration,
+        // and no declaration at all keeps the 60 s fallback.
+        let template: PluginTemplate = serde_json::from_str(
+            r#"{"id":"t","meta":{"refreshIntervalSeconds":900},"execution":{"type":"http","url":"https://example.com","interval":45},"outputs":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(effective_interval(&template, None), 45);
+        let template: PluginTemplate = serde_json::from_str(
+            r#"{"id":"t","execution":{"type":"http","url":"https://example.com"},"outputs":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(effective_interval(&template, None), 60);
+        // Absurd declarations/overrides stay inside the Settings range.
+        assert_eq!(effective_interval(&template, Some(0)), 5);
+        assert_eq!(effective_interval(&template, Some(u64::MAX)), 86400);
+    }
+
+    #[test]
+    fn declared_timeout_seconds_is_parsed_and_capped() {
+        // Every bundled plugin declares `timeoutSeconds` (camelCase,
+        // per the guide). It used to be dropped by serde — the field
+        // is `timeout_seconds` with no alias — and the fetch
+        // hardcoded 10 s regardless of the declaration.
+        let template: PluginTemplate = serde_json::from_str(
+            r#"{"id":"t","execution":{"type":"http","url":"https://example.com","timeoutSeconds":3},"outputs":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(template.execution.timeout_seconds, 3);
+        // Chain steps may override per step, same spelling.
+        let template: PluginTemplate = serde_json::from_str(
+            r#"{"id":"t","execution":{"type":"chain","timeoutSeconds":20,"steps":[{"url":"https://example.com","timeoutSeconds":2},{"url":"https://example.com"}]},"outputs":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(template.execution.steps[0].timeout_seconds, 2);
+        assert_eq!(template.execution.steps[1].timeout_seconds, 0);
+        // Resolution: step wins, then execution, then the 10 s
+        // default; the host caps declarations at 30 s so a plugin
+        // cannot pin the collector on a hung endpoint.
+        assert_eq!(effective_timeout(2, 20), Duration::from_secs(2));
+        assert_eq!(effective_timeout(0, 20), Duration::from_secs(20));
+        assert_eq!(effective_timeout(0, 0), Duration::from_secs(10));
+        assert_eq!(effective_timeout(3600, 0), Duration::from_secs(30));
+        assert_eq!(effective_timeout(0, u64::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn required_inputs_are_parsed_and_gate_the_fetch() {
+        // Bundled weather/universal-api declare required inputs; the
+        // flag used to be dropped by serde (no such field), so
+        // enabling them unconfigured fetched an empty URL, and a
+        // required session-only secret kept hitting its endpoint
+        // unauthenticated after restart.
+        let template: PluginTemplate = serde_json::from_str(
+            r#"{"id":"t","inputs":[
+                {"key":"endpoint","label":"Endpoint","required":true,"help":"Full URL"},
+                {"key":"api_key","label":"API key","type":"secret","required":true},
+                {"key":"owner","label":"Owner","required":true,"default":"octocat"},
+                {"key":"token","label":"Token","type":"secret","required":false}
+            ],"execution":{"type":"http","url":"{{input.endpoint}}"},"outputs":[]}"#,
+        )
+        .unwrap();
+        assert!(template.inputs[0].required);
+        assert_eq!(template.inputs[0].help, "Full URL");
+        assert!(!template.inputs[3].required);
+
+        // Defaults satisfy a required input; unset, empty and
+        // whitespace-only values do not; optional inputs never gate.
+        let mut vars: BTreeMap<String, String> = template
+            .inputs
+            .iter()
+            .map(|i| (i.key.clone(), i.default.clone()))
+            .collect();
+        assert_eq!(
+            missing_required_inputs(&template, &vars),
+            vec!["Endpoint", "API key"]
+        );
+        vars.insert("endpoint".into(), "  ".into());
+        vars.insert("api_key".into(), "k".into());
+        assert_eq!(missing_required_inputs(&template, &vars), vec!["Endpoint"]);
+        vars.insert("endpoint".into(), "https://example.com".into());
+        assert!(missing_required_inputs(&template, &vars).is_empty());
+
+        // Poll reports not-configured instead of fetching: the URL
+        // here would fail SSRF validation if it were ever fetched,
+        // so the error must be the missing-input one, with no
+        // metrics and no last_run armed.
+        let mut engine = PluginEngine {
+            templates: vec![template],
+            load_errors: Vec::new(),
+            last_run: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            results: BTreeMap::new(),
+        };
+        let enabled = BTreeMap::from([("t".to_string(), true)]);
+        let metrics = engine.poll(&enabled, &BTreeMap::new(), &BTreeMap::new());
+        assert!(metrics.is_empty());
+        assert!(engine.last_run.is_empty());
+        let error = engine.results["t"].error.as_deref().unwrap();
+        assert!(error.contains("not configured"), "{error}");
+        assert!(error.contains("Endpoint"), "{error}");
+
+        // Disabling clears the stale result so its warning does not
+        // outlive the plugin being switched off.
+        engine.poll(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        assert!(engine.results.is_empty());
+    }
+
+    fn step_with_extract(response_format: &str, extract: &[(&str, &str)]) -> PluginStep {
+        PluginStep {
+            id: String::new(),
+            url: "https://example.com".into(),
+            method: "GET".into(),
+            headers: BTreeMap::new(),
+            body: String::new(),
+            extract: extract
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            process: Vec::new(),
+            response_format: response_format.into(),
+            continue_on_error: false,
+            skip_if_set: String::new(),
+            proxy: String::new(),
+            cache_minutes: 0,
+            timeout_seconds: 0,
+        }
+    }
+
+    #[test]
+    fn missing_output_path_degrades_to_fallback_not_whole_plugin() {
+        // The bundled universal-api declares $.value, $.data.value
+        // and $.status; a real API rarely has all three. Output
+        // extracts used to be strict, so the first missing path
+        // failed the whole plugin and no output rendered — the
+        // guide promises per-output fallbacks instead.
+        let step = step_with_extract(
+            "json",
+            &[
+                ("value_1", "$.value"),
+                ("value_2", "$.data.value"),
+                ("status", "$.status"),
+                ("language", "$.language"),
+            ],
+        );
+        let optional: BTreeSet<String> = ["value_1", "value_2", "status", "language"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let vars = BTreeMap::new();
+        let extracted = extract_step_values(
+            &step,
+            r#"{"value": 42, "status": "ok", "language": null}"#,
+            &vars,
+            &optional,
+        )
+        .unwrap();
+        assert_eq!(extracted.get("value_1").map(String::as_str), Some("42"));
+        assert_eq!(extracted.get("status").map(String::as_str), Some("ok"));
+        // Missing and null outputs stay unset for the fallback.
+        assert!(!extracted.contains_key("value_2"));
+        assert!(!extracted.contains_key("language"));
+
+        // Explicit extracts stay strict: process/chain steps may
+        // depend on the variable, and null still yields "".
+        let strict = step_with_extract("json", &[("needed", "$.missing")]);
+        assert!(extract_step_values(&strict, "{}", &vars, &BTreeSet::new()).is_err());
+        let strict_null = step_with_extract("json", &[("needed", "$.language")]);
+        let extracted = extract_step_values(
+            &strict_null,
+            r#"{"language": null}"#,
+            &vars,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(extracted.get("needed").map(String::as_str), Some(""));
+
+        // Text responses: an output without a path shows the whole
+        // body trimmed; a JSON-style path on a text output falls
+        // back, while an explicit one still errors.
+        let text_step = step_with_extract("text", &[("body", "$"), ("field", "$.x")]);
+        let optional: BTreeSet<String> = ["body", "field"].iter().map(|s| s.to_string()).collect();
+        let extracted = extract_step_values(&text_step, "  hello\n", &vars, &optional).unwrap();
+        assert_eq!(extracted.get("body").map(String::as_str), Some("hello"));
+        assert!(!extracted.contains_key("field"));
+        assert!(extract_step_values(&text_step, "hello", &vars, &BTreeSet::new()).is_err());
+    }
+
+    #[test]
+    fn output_fallback_defaults_to_dash() {
+        let output = |fallback: &str, format_val: &str| PluginOutput {
+            key: "stars".into(),
+            label: String::new(),
+            short_label: String::new(),
+            format_kind: String::new(),
+            format_val: format_val.into(),
+            unit: String::new(),
+            color: String::new(),
+            path: "$.stargazers_count".into(),
+            fallback: fallback.into(),
+        };
+        let empty = BTreeMap::new();
+        // Declared fallback wins; undeclared means the guide's
+        // default "—", not the blank the old code rendered.
+        assert_eq!(render_plugin_output(&output("—", ""), &empty), "—");
+        assert_eq!(render_plugin_output(&output("n/a", ""), &empty), "n/a");
+        assert_eq!(render_plugin_output(&output("", ""), &empty), "—");
+        // A real zero is a value, not a missing one.
+        let vars = BTreeMap::from([("stars".to_string(), "0".to_string())]);
+        assert_eq!(render_plugin_output(&output("n/a", ""), &vars), "0");
+        // An empty extracted value and an empty-rendering template
+        // both fall back.
+        let vars = BTreeMap::from([("stars".to_string(), String::new())]);
+        assert_eq!(render_plugin_output(&output("n/a", ""), &vars), "n/a");
+        assert_eq!(
+            render_plugin_output(&output("n/a", "{{stars}}"), &empty),
+            "n/a"
+        );
+        let vars = BTreeMap::from([("stars".to_string(), "7".to_string())]);
+        assert_eq!(
+            render_plugin_output(&output("n/a", "{{stars}} stars"), &vars),
+            "7 stars"
+        );
+    }
+
+    #[test]
+    fn declared_output_format_and_unit_are_rendered() {
+        // The bundled plugins declare `format`/`unit` on every output;
+        // both used to be dropped, so temperature/humidity/stars all
+        // rendered as bare raw values.
+        let render = |json: &str, value: &str| {
+            let output: PluginOutput = serde_json::from_str(json).unwrap();
+            let vars = BTreeMap::from([(output.key.clone(), value.to_string())]);
+            render_plugin_output(&output, &vars)
+        };
+        assert_eq!(
+            render(
+                r#"{"key":"temperature","format":"number","unit":"°C"}"#,
+                "21.5"
+            ),
+            "21.5°C"
+        );
+        assert_eq!(
+            render(r#"{"key":"wind","format":"number","unit":"km/h"}"#, "12"),
+            "12 km/h"
+        );
+        assert_eq!(
+            render(r#"{"key":"humidity","format":"percent"}"#, "65"),
+            "65%"
+        );
+        // A value already carrying % does not gain a second one.
+        assert_eq!(
+            render(r#"{"key":"humidity","format":"percent","unit":"%"}"#, "65%"),
+            "65%"
+        );
+        assert_eq!(
+            render(r#"{"key":"stars","format":"number"}"#, "1234567"),
+            "1,234,567"
+        );
+        assert_eq!(
+            render(r#"{"key":"stars","format":"number"}"#, "-1234.50"),
+            "-1,234.50"
+        );
+        // Non-numeric values under a numeric kind show verbatim.
+        assert_eq!(render(r#"{"key":"stars","format":"number"}"#, "N/A"), "N/A");
+        assert_eq!(
+            render(r#"{"key":"size","format":"bytes"}"#, "1536"),
+            "1.5 KiB"
+        );
+        assert_eq!(
+            render(r#"{"key":"uptime","format":"duration"}"#, "3661"),
+            "01:01:01"
+        );
+        assert_eq!(
+            render(
+                r#"{"key":"updated_at","format":"date"}"#,
+                "2026-12-28T06:42:44Z"
+            ),
+            "2026-12-28 06:42"
+        );
+        assert_eq!(
+            render(r#"{"key":"updated_at","format":"date"}"#, "1798440120"),
+            "2026-12-28 06:42 UTC"
+        );
+        assert_eq!(
+            render(r#"{"key":"language","format":"text"}"#, "Rust"),
+            "Rust"
+        );
+        // The fallback never gains the unit.
+        let output: PluginOutput =
+            serde_json::from_str(r#"{"key":"temperature","format":"number","unit":"°C"}"#).unwrap();
+        assert_eq!(render_plugin_output(&output, &BTreeMap::new()), "—");
+    }
+
+    #[test]
+    fn invalid_plugin_files_are_reported_not_silently_dropped() {
+        // Loading used to swallow read/parse failures, so a typo in
+        // a hand-written plugin made it vanish from Settings with
+        // no hint why. The guide promises invalid files are listed
+        // with their validation error and not executed.
+        let dir = std::env::temp_dir().join(format!("rm-plugin-load-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("good.json"),
+            r#"{"id":"good","meta":{"name":"Good"},"execution":{"type":"http","url":"https://example.com"},"outputs":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("broken.json"), "{not json").unwrap();
+        std::fs::write(
+            dir.join("command.json"),
+            r#"{"id":"cmd","execution":{"type":"command","url":"calc"},"outputs":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("empty-chain.json"),
+            r#"{"id":"chain","execution":{"type":"chain","steps":[]},"outputs":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a plugin").unwrap();
+        let engine = PluginEngine::load(&[dir.as_path()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(engine.templates.len(), 1);
+        assert_eq!(engine.templates[0].id, "good");
+        assert_eq!(engine.load_errors.len(), 3, "{:?}", engine.load_errors);
+        assert!(
+            engine
+                .load_errors
+                .iter()
+                .any(|e| e.starts_with("broken.json: ")),
+            "{:?}",
+            engine.load_errors
+        );
+        assert!(
+            engine
+                .load_errors
+                .iter()
+                .any(|e| e.contains("unsupported execution type: command")),
+            "{:?}",
+            engine.load_errors
+        );
+        assert!(
+            engine.load_errors.iter().any(|e| e.contains("no steps")),
+            "{:?}",
+            engine.load_errors
+        );
+        // A missing directory is not an error (first run).
+        let engine = PluginEngine::load(&[Path::new("/nonexistent-rm-plugins")]);
+        assert!(engine.templates.is_empty() && engine.load_errors.is_empty());
+    }
+
+    #[test]
+    fn secret_inputs_are_collected_by_declaration_not_by_name() {
+        // The save path strips exactly these pairs from
+        // settings.json. A secret input named `key` (no credential
+        // word for the name heuristic to catch) and one declaring
+        // `Secret` with different casing must both be collected;
+        // plain inputs must not be.
+        let dir =
+            std::env::temp_dir().join(format!("rm-plugin-secret-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.json"),
+            r#"{"id":"demo","execution":{"type":"http","url":"https://example.com"},
+                "inputs":[
+                  {"key":"city","type":"string"},
+                  {"key":"key","type":"secret"},
+                  {"key":"bearer","type":"Secret"},
+                  {"key":"pin","type":"password"}
+                ],"outputs":[]}"#,
+        )
+        .unwrap();
+        let engine = PluginEngine::load(&[dir.as_path()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            engine.secret_inputs(),
+            BTreeSet::from([
+                ("demo".to_string(), "key".to_string()),
+                ("demo".to_string(), "bearer".to_string()),
+                ("demo".to_string(), "pin".to_string()),
+            ])
+        );
     }
 }

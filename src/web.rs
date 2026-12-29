@@ -77,11 +77,53 @@ pub struct WebServer {
     accept_thread: Option<std::thread::JoinHandle<()>>,
     pub address: String,
 }
+/// The URL shown in the status line and handed to the browser.
+///
+/// Two inputs used to produce an unusable URL even though the
+/// server itself started fine: an IPv6 bind (`::1`) needs brackets
+/// in a URL authority or the port cannot be told apart from the
+/// address, and a user-chosen token containing `&`, `#`, `+` or
+/// spaces was interpolated raw, so the link truncated the token
+/// (or split it into extra query parameters) and the page it
+/// opened could only 401. The token is percent-encoded here and
+/// percent-decoded by [`query_token`] on the way back in, so the
+/// round trip is exact. A bind already typed with brackets
+/// (`[::1]`) is accepted and not double-bracketed.
+fn web_address(bind: &str, port: u16, token: &str) -> String {
+    let host = bind.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let authority = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let mut encoded = String::with_capacity(token.len());
+    for byte in token.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    format!("http://{authority}:{port}/?token={encoded}")
+}
+
 impl WebServer {
     pub fn start(bind: &str, port: u16, token: String, shared: Shared) -> Result<Self, String> {
+        // Accept a bracketed IPv6 bind as typed for the URL; the
+        // listener wants the bare address.
+        let bind = bind.trim();
+        let bind = bind
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(bind);
         let listener = TcpListener::bind((bind, port)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let address = format!("http://{}:{}/?token={}", bind, port, token);
+        let address = web_address(bind, port, &token);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_thread = stop.clone();
         let limiter = ConnectionLimiter::default();
@@ -589,6 +631,41 @@ mod tests {
         assert_eq!(query_token("token=%zz%2"), "%zz%2");
         // Percent-encoded UTF-8 decodes back to the token text.
         assert_eq!(query_token("token=%E4%B8%AD%E6%96%87"), "中文");
+    }
+    #[test]
+    fn web_address_brackets_ipv6_and_encodes_token() {
+        // The common cases are unchanged.
+        assert_eq!(
+            web_address("127.0.0.1", 8765, "rm-0123abcd"),
+            "http://127.0.0.1:8765/?token=rm-0123abcd"
+        );
+        assert_eq!(
+            web_address("localhost", 8765, "rm-0123abcd"),
+            "http://localhost:8765/?token=rm-0123abcd"
+        );
+        // An IPv6 bind needs brackets or the port merges into the
+        // address and the status-line / "open" link is unusable,
+        // even though the server bound successfully. Brackets typed
+        // by the user are not doubled.
+        assert_eq!(
+            web_address("::1", 8765, "rm-0123abcd"),
+            "http://[::1]:8765/?token=rm-0123abcd"
+        );
+        assert_eq!(
+            web_address("[::1]", 8765, "rm-0123abcd"),
+            "http://[::1]:8765/?token=rm-0123abcd"
+        );
+        // A user-chosen token with query-significant characters is
+        // percent-encoded so the link carries it whole, and the
+        // server's own decoder recovers it exactly.
+        let token = "a+b/c=&d#e f";
+        let address = web_address("127.0.0.1", 8765, token);
+        assert_eq!(
+            address,
+            "http://127.0.0.1:8765/?token=a%2Bb%2Fc%3D%26d%23e%20f"
+        );
+        let query = address.split_once('?').unwrap().1;
+        assert_eq!(query_token(query), token);
     }
     #[test]
     fn request_head_completion_detection() {

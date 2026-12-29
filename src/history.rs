@@ -104,13 +104,9 @@ impl HistoryStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_string(&self.state).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        std::fs::rename(tmp, &self.path).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string(&self.state).map_err(|e| e.to_string())?;
+        crate::util::write_file_atomically(&self.path, text.as_bytes())
+            .map_err(|e| e.to_string())?;
         self.last_saved = std::time::Instant::now();
         Ok(())
     }

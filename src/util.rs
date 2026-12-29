@@ -54,9 +54,13 @@ pub fn clamp_percent(v: f32) -> f32 {
 }
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    // The length difference must not be truncated: folding it into a
+    // u8 made lengths differing by a multiple of 256 compare equal
+    // when the extra bytes were NUL, so the web token check accepted
+    // `<token>` followed by 256 percent-decoded `%00` bytes.
+    let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
-        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
     }
     diff == 0
 }
@@ -85,6 +89,50 @@ pub fn preserve_corrupt_file(path: &std::path::Path) -> Option<std::path::PathBu
         return std::fs::rename(path, &candidate).ok().map(|()| candidate);
     }
     None
+}
+/// Write `contents` to `path` so a crash or power loss cannot leave a
+/// torn file behind: write a sibling temp file, fsync it, rename over
+/// the target, then fsync the directory (Unix) so the rename itself
+/// is durable. The previous write-temp-then-rename saves skipped both
+/// fsyncs, so the OS was free to persist the rename before the data —
+/// after a power cut `settings.json`/`history.json` could come back
+/// empty or half-written and load as "corrupt" defaults, losing alert
+/// rules and history even though the save had reported success.
+/// A failed write removes the temp file and leaves the old target
+/// untouched.
+pub fn write_file_atomically(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "state".into());
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let write_tmp = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()
+    };
+    if let Err(e) = write_tmp() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Best effort: some filesystems reject directory fsync, and the
+    // file contents are already durable either way.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 pub fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
@@ -154,6 +202,16 @@ mod tests {
         assert_eq!(format_duration(90061), "1d 01:01:01");
         assert!(constant_time_eq("abc", "abc"));
         assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "abcd"));
+        assert!(!constant_time_eq("", "a"));
+        // Lengths differing by a multiple of 256 with NUL padding
+        // must not compare equal (the length diff was once folded
+        // into a u8, which truncated 256/512 to 0).
+        for extra in [256, 512] {
+            let padded = format!("abc{}", "\0".repeat(extra));
+            assert!(!constant_time_eq(&padded, "abc"));
+            assert!(!constant_time_eq("abc", &padded));
+        }
     }
     #[test]
     fn preserve_corrupt_file_moves_aside_without_clobbering() {
@@ -174,6 +232,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{broken");
         // Nothing to move: no file is created.
         assert_eq!(preserve_corrupt_file(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("rm-atomic-write-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Parent directories are created; content lands verbatim.
+        let path = dir.join("nested").join("settings.json");
+        write_file_atomically(&path, b"{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+        // Replacing an existing file works and no temp file remains
+        // for a later save (or the corrupt-file preservation) to trip
+        // over.
+        write_file_atomically(&path, b"{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        assert!(!dir.join("nested").join("settings.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
