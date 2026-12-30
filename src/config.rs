@@ -22,6 +22,7 @@ impl DisplayMode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MetricConfig {
     pub key: String,
     pub label: String,
@@ -30,6 +31,22 @@ pub struct MetricConfig {
     pub visible_panel: bool,
     pub visible_taskbar: bool,
     pub sort_order: i32,
+}
+impl Default for MetricConfig {
+    fn default() -> Self {
+        // A metric entry missing a field (older file, hand edit)
+        // must not fail the whole settings parse; visibility
+        // defaults on, matching `MetricConfig::new`.
+        Self {
+            key: String::new(),
+            label: String::new(),
+            short_label: String::new(),
+            unit: String::new(),
+            visible_panel: true,
+            visible_taskbar: true,
+            sort_order: 0,
+        }
+    }
 }
 impl MetricConfig {
     fn new(key: &str, label: &str, short: &str, unit: &str, order: i32) -> Self {
@@ -46,6 +63,7 @@ impl MetricConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Thresholds {
     pub load_warn: f64,
     pub load_crit: f64,
@@ -77,14 +95,43 @@ impl Default for Thresholds {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AlertRule {
+    // Per-field defaults, deliberately not `#[serde(default)]` on
+    // the struct: that would fill a truncated rule from
+    // `AlertRule::default()` and resurrect it as an enabled
+    // duplicate "cpu-high". Missing identity fields stay empty
+    // and `normalize` disables such a rule; missing tuning fields
+    // take the same values a new rule starts with.
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub metric: String,
+    #[serde(default = "default_rule_operator")]
     pub operator: String,
+    #[serde(default = "default_rule_threshold")]
     pub threshold: f64,
+    #[serde(default = "default_rule_duration_secs")]
     pub duration_secs: u64,
+    #[serde(default = "default_rule_cooldown_secs")]
     pub cooldown_secs: u64,
+    #[serde(default = "default_true")]
     pub enabled: bool,
+}
+fn default_rule_operator() -> String {
+    ">=".into()
+}
+fn default_rule_threshold() -> f64 {
+    90.0
+}
+fn default_rule_duration_secs() -> u64 {
+    30
+}
+fn default_rule_cooldown_secs() -> u64 {
+    300
+}
+fn default_true() -> bool {
+    true
 }
 impl Default for AlertRule {
     fn default() -> Self {
@@ -275,10 +322,12 @@ impl Settings {
         // A missing file is a first run; an existing but unparseable
         // one is preserved aside before falling back to defaults, so
         // the save-on-startup cannot destroy the user's settings.
-        let mut settings = match std::fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str::<Self>(&text) {
-                Ok(settings) => settings,
-                Err(_) => {
+        // Bounded: settings are kilobytes; an oversized file is
+        // preserved aside as corrupt below, never loaded whole.
+        let mut settings = match crate::util::read_text_file_bounded(path, 4 * 1024 * 1024) {
+            Ok(text) => match parse_settings(&text) {
+                Some(settings) => settings,
+                None => {
                     crate::util::preserve_corrupt_file(path);
                     Self::default()
                 }
@@ -319,6 +368,10 @@ impl Settings {
         crate::util::write_file_atomically(path, text.as_bytes()).map_err(|e| e.to_string())
     }
     pub fn normalize(&mut self) {
+        // Canonicalize so the settings dropdown, the builtin table
+        // and the pack file name all agree (see
+        // `i18n::normalize_language`).
+        self.language = crate::i18n::normalize_language(&self.language);
         self.refresh_ms = self.refresh_ms.clamp(200, 5000);
         self.hidden_refresh_ms = self.hidden_refresh_ms.clamp(1000, 60_000);
         // `f32::clamp` passes NaN through, and serde_json writes a
@@ -383,6 +436,19 @@ impl Settings {
         // fire the temperature alert on every cooldown, forever.
         self.alert_temp_threshold = sane_clamp(self.alert_temp_threshold, 85.0, 50.0, 110.0);
         for rule in &mut self.alert_rules {
+            // Identity fields are matched exactly (engine state is
+            // keyed by id, readings by metric), so stray whitespace
+            // from a hand edit would make a rule silently never
+            // match instead of watching what it names.
+            rule.id = rule.id.trim().to_string();
+            rule.metric = rule.metric.trim().to_string();
+            rule.operator = rule.operator.trim().to_string();
+            if rule.id.is_empty() || rule.metric.is_empty() {
+                // A rule that lost its identity to a truncated or
+                // hand-edited file cannot be evaluated or tracked;
+                // disable it instead of guessing what it watched.
+                rule.enabled = false;
+            }
             // A week is beyond any sustained/cooldown intent; the cap
             // also keeps the engine's seconds-to-ms math far from
             // overflow (it saturates as a second line of defence).
@@ -395,6 +461,26 @@ impl Settings {
                 rule.enabled = false;
             }
         }
+        // Duplicate rule ids cannot both work: the anomaly engine
+        // keys sustained/active/cooldown state by id, so two rules
+        // sharing one reset each other's timer on every unmatched
+        // sample and suppress each other once fired. Keep the
+        // first (the one earlier in the file wins, as with the
+        // metric dedupe below).
+        let mut seen_rule_ids = BTreeSet::new();
+        self.alert_rules
+            .retain(|rule| seen_rule_ids.insert(rule.id.clone()));
+        // Entries that lost their key cannot render or be matched
+        // to a reading; the defaults pass below re-adds any real
+        // metric that is missing. Duplicate keys render the same
+        // metric twice on the panel/taskbar and twice in Settings
+        // (toggling one copy leaves the other), so keep the first
+        // occurrence with its customized label/visibility/order.
+        let mut seen_metric_keys = BTreeSet::new();
+        self.metrics.retain_mut(|m| {
+            m.key = m.key.trim().to_string();
+            !m.key.is_empty() && seen_metric_keys.insert(m.key.clone())
+        });
         if self.metrics.is_empty() {
             self.metrics = default_metrics();
         }
@@ -541,6 +627,164 @@ fn sane_maximum(value: f32, default: f32, cap: f32) -> f32 {
     }
 }
 
+/// Parse settings field by field. The whole-document deserialize
+/// used to make one malformed field — `opacity` written as a
+/// string by a hand edit or a merge, an unknown `mode` from a
+/// newer build, a `web_port` past the `u16` range, one metric or
+/// alert-rule entry whose field changed type — fail the entire
+/// file, so every setting (language, theme, metric layout, alert
+/// rules, plugin inputs) reset to defaults and the original
+/// survived only as `.corrupt`. Now each field is parsed on its
+/// own: a field that does not parse keeps its default, list and
+/// map entries degrade individually, and the rest load. A
+/// document that is not a JSON object at all is still corrupt as
+/// a whole (`None`), so the caller preserves it aside instead of
+/// silently replacing it.
+fn parse_settings(text: &str) -> Option<Settings> {
+    let serde_json::Value::Object(mut root) = crate::util::parse_json_value(text)? else {
+        return None;
+    };
+    let mut settings = Settings::default();
+    macro_rules! field {
+        ($($name:ident),+ $(,)?) => {$(
+            take_field(&mut root, stringify!($name), &mut settings.$name);
+        )+};
+    }
+    field!(
+        schema_version,
+        language,
+        theme,
+        accent_color,
+        mode,
+        refresh_ms,
+        hidden_refresh_ms,
+        animation_speed,
+        opacity,
+        ui_scale,
+        panel_width,
+        always_on_top,
+        click_through,
+        auto_hide_edge,
+        clamp_to_screen,
+        hide_tray_icon,
+        hotkey_enabled,
+        hotkey,
+        auto_start,
+        auto_check_update,
+        window_position,
+        taskbar_offset,
+        taskbar_single_line,
+        horizontal_single_line,
+        preferred_network,
+        preferred_disk,
+        preferred_gpu,
+        ignore_smb_traffic,
+        memory_display_percent,
+        fps_enabled,
+        presentmon_path,
+        sensor_bridge_path,
+        web_enabled,
+        web_bind,
+        web_port,
+        web_token,
+        alert_temp_enabled,
+        alert_temp_threshold,
+        recorded_max_cpu_power_w,
+        recorded_max_gpu_power_w,
+        recorded_max_fps,
+    );
+    if let Some(serde_json::Value::Object(mut thresholds)) = root.remove("thresholds") {
+        let t = &mut settings.thresholds;
+        macro_rules! threshold {
+            ($($name:ident),+ $(,)?) => {$(
+                take_field(&mut thresholds, stringify!($name), &mut t.$name);
+            )+};
+        }
+        threshold!(
+            load_warn,
+            load_crit,
+            temp_warn,
+            temp_crit,
+            disk_warn_mb,
+            disk_crit_mb,
+            net_up_warn_mb,
+            net_up_crit_mb,
+            net_down_warn_mb,
+            net_down_crit_mb,
+        );
+    }
+    take_entries(&mut root, "metrics", &mut settings.metrics);
+    take_entries(&mut root, "alert_rules", &mut settings.alert_rules);
+    take_map(&mut root, "group_aliases", &mut settings.group_aliases);
+    take_map(&mut root, "plugin_enabled", &mut settings.plugin_enabled);
+    take_map(
+        &mut root,
+        "plugin_intervals",
+        &mut settings.plugin_intervals,
+    );
+    if let Some(serde_json::Value::Object(plugins)) = root.remove("plugin_inputs") {
+        settings.plugin_inputs = plugins
+            .into_iter()
+            .filter_map(|(plugin, inputs)| {
+                let serde_json::Value::Object(inputs) = inputs else {
+                    return None;
+                };
+                let inputs: BTreeMap<String, String> = inputs
+                    .into_iter()
+                    .filter_map(|(key, value)| serde_json::from_value(value).ok().map(|v| (key, v)))
+                    .collect();
+                (!inputs.is_empty()).then_some((plugin, inputs))
+            })
+            .collect();
+    }
+    Some(settings)
+}
+
+/// Replace `slot` with the parsed `name` field when present and
+/// well-typed; a missing or malformed field leaves the default.
+fn take_field<T: serde::de::DeserializeOwned>(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    slot: &mut T,
+) {
+    if let Some(value) = root.remove(name)
+        && let Ok(value) = serde_json::from_value(value)
+    {
+        *slot = value;
+    }
+}
+
+/// Like `take_field` for a list: entries parse individually, so
+/// one malformed metric/rule is dropped instead of the list (and
+/// the file) with it. A non-array value keeps the default list.
+fn take_entries<T: serde::de::DeserializeOwned>(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    slot: &mut Vec<T>,
+) {
+    if let Some(serde_json::Value::Array(entries)) = root.remove(name) {
+        *slot = entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value(entry).ok())
+            .collect();
+    }
+}
+
+/// Like `take_entries` for a map: one malformed value drops only
+/// its own entry. A non-object value keeps the default map.
+fn take_map<V: serde::de::DeserializeOwned>(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    slot: &mut BTreeMap<String, V>,
+) {
+    if let Some(serde_json::Value::Object(entries)) = root.remove(name) {
+        *slot = entries
+            .into_iter()
+            .filter_map(|(key, value)| serde_json::from_value(value).ok().map(|v| (key, v)))
+            .collect();
+    }
+}
+
 pub fn is_sensitive_input_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     [
@@ -671,6 +915,172 @@ mod tests {
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back.thresholds.load_warn, 60.0);
     }
+    #[test]
+    fn partial_nested_fields_do_not_reset_everything() {
+        // An older or hand-edited file missing nested fields used
+        // to fail the whole parse and reset every setting to
+        // defaults (the original survived only as `.corrupt`).
+        // Each missing field now takes its own default and the
+        // values that are present are kept.
+        let text = r#"{
+            "language": "en",
+            "thresholds": {"load_warn": 70.0},
+            "metrics": [{"key": "cpu.load", "visible_panel": false}],
+            "alert_rules": [
+                {"id": "gpu-hot", "metric": "gpu.temp", "threshold": 85.0},
+                {"threshold": 1.0}
+            ]
+        }"#;
+        let mut settings: Settings = serde_json::from_str(text).unwrap();
+        settings.normalize();
+        assert_eq!(settings.language, "en");
+        assert_eq!(settings.thresholds.load_warn, 70.0);
+        assert_eq!(
+            settings.thresholds.temp_crit,
+            Thresholds::default().temp_crit
+        );
+        let cpu = settings
+            .metrics
+            .iter()
+            .find(|m| m.key == "cpu.load")
+            .unwrap();
+        assert!(!cpu.visible_panel);
+        assert!(cpu.visible_taskbar);
+        // Defaults for the other metrics are still filled in.
+        assert!(settings.metrics.iter().any(|m| m.key == "mem.load"));
+        // A rule missing only tuning fields keeps its identity and
+        // stays enabled with new-rule defaults…
+        let rule = &settings.alert_rules[0];
+        assert_eq!(rule.id, "gpu-hot");
+        assert!(rule.enabled);
+        assert_eq!(rule.operator, ">=");
+        assert_eq!(rule.duration_secs, 30);
+        // …while a rule with no identity is disabled, not
+        // resurrected as a duplicate enabled "cpu-high".
+        let orphan = &settings.alert_rules[1];
+        assert!(orphan.id.is_empty());
+        assert!(!orphan.enabled);
+    }
+
+    #[test]
+    fn normalize_dedupes_metric_keys_and_rule_ids() {
+        // A merged/hand-edited file can carry the same metric key
+        // or rule id twice: the metric would render twice on the
+        // panel (toggling one copy in Settings leaves the other),
+        // and the rules would share one engine state entry and
+        // reset/suppress each other. First occurrence wins, and
+        // identity fields are trimmed so " cpu.load " still
+        // matches its reading instead of sitting unavailable.
+        let text = r#"{
+            "metrics": [
+                {"key": " cpu.load ", "label": "Mine", "visible_panel": false},
+                {"key": "cpu.load", "label": "Copy"}
+            ],
+            "alert_rules": [
+                {"id": " hot ", "metric": " cpu.temp ", "threshold": 85.0},
+                {"id": "hot", "metric": "gpu.temp", "threshold": 90.0},
+                {"id": "mem", "metric": "mem.load", "threshold": 90.0}
+            ]
+        }"#;
+        let mut settings: Settings = serde_json::from_str(text).unwrap();
+        settings.normalize();
+        let cpu: Vec<_> = settings
+            .metrics
+            .iter()
+            .filter(|m| m.key == "cpu.load")
+            .collect();
+        assert_eq!(cpu.len(), 1);
+        assert_eq!(cpu[0].label, "Mine");
+        assert!(!cpu[0].visible_panel);
+        let ids: Vec<&str> = settings.alert_rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["hot", "mem"]);
+        assert_eq!(settings.alert_rules[0].metric, "cpu.temp");
+        assert_eq!(settings.alert_rules[0].threshold, 85.0);
+    }
+
+    #[test]
+    fn malformed_fields_degrade_individually() {
+        // One field with the wrong type (hand edit, merge, a newer
+        // build's enum variant) used to fail the whole-document
+        // parse and reset every setting to defaults. Each field —
+        // and each list/map entry — now degrades on its own.
+        let text = r#"{
+            "language": "en",
+            "mode": "diagonal",
+            "opacity": "0.9",
+            "refresh_ms": 500,
+            "web_port": 99999,
+            "recorded_max_fps": 1e999,
+            "future_field": -1e999,
+            "thresholds": {"load_warn": "high", "load_crit": 95.0},
+            "metrics": [
+                {"key": "cpu.load", "visible_panel": false},
+                {"key": "mem.load", "visible_panel": "yes"},
+                "not-an-object"
+            ],
+            "alert_rules": [
+                {"id": "gpu-hot", "metric": "gpu.temp", "threshold": 85.0},
+                {"id": "bad", "metric": "cpu.load", "threshold": "hot"}
+            ],
+            "plugin_enabled": {"weather": true, "broken": "yes"},
+            "plugin_inputs": {
+                "weather": {"city": "Oslo", "units": 3},
+                "broken": "not-an-object"
+            },
+            "group_aliases": {"chrome": "Browser", "bad": 1}
+        }"#;
+        let mut settings = parse_settings(text).unwrap();
+        settings.normalize();
+        // Well-typed fields survive…
+        assert_eq!(settings.language, "en");
+        assert_eq!(settings.refresh_ms, 500);
+        assert_eq!(settings.thresholds.load_crit, 95.0);
+        // …malformed ones fall back to their own defaults.
+        assert_eq!(settings.mode, DisplayMode::Panel);
+        assert_eq!(settings.opacity, Settings::default().opacity);
+        assert_eq!(settings.web_port, Settings::default().web_port);
+        // An overflow number (valid JSON, out of f64 range) used
+        // to fail the Value parse before any field could degrade,
+        // resetting every setting; it now degrades alone, even in
+        // a field this build does not know.
+        assert_eq!(
+            settings.recorded_max_fps,
+            Settings::default().recorded_max_fps
+        );
+        assert_eq!(
+            settings.thresholds.load_warn,
+            Thresholds::default().load_warn
+        );
+        // Entries degrade individually: the good metric keeps its
+        // customization, the malformed ones are dropped (defaults
+        // are re-added by normalize), the good rule survives.
+        let cpu = settings
+            .metrics
+            .iter()
+            .find(|m| m.key == "cpu.load")
+            .unwrap();
+        assert!(!cpu.visible_panel);
+        assert!(settings.metrics.iter().any(|m| m.key == "mem.load"));
+        assert_eq!(settings.alert_rules.len(), 1);
+        assert_eq!(settings.alert_rules[0].id, "gpu-hot");
+        assert_eq!(settings.plugin_enabled.get("weather"), Some(&true));
+        assert!(!settings.plugin_enabled.contains_key("broken"));
+        assert_eq!(
+            settings.plugin_inputs["weather"].get("city").unwrap(),
+            "Oslo"
+        );
+        assert!(!settings.plugin_inputs["weather"].contains_key("units"));
+        assert!(!settings.plugin_inputs.contains_key("broken"));
+        assert_eq!(settings.group_aliases.get("chrome").unwrap(), "Browser");
+        assert!(!settings.group_aliases.contains_key("bad"));
+        // Not a JSON object at all: still corrupt as a whole.
+        assert!(parse_settings("[1, 2]").is_none());
+        assert!(parse_settings("{broken").is_none());
+        // An empty object is all defaults, as before.
+        let empty = parse_settings("{}").unwrap();
+        assert_eq!(empty.refresh_ms, Settings::default().refresh_ms);
+    }
+
     #[test]
     fn hidden_refresh_throttles_only_when_hidden() {
         let mut s = Settings {

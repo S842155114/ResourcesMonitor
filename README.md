@@ -45,7 +45,7 @@ ResourcesMonitor 是一个用 Rust 编写的 Windows 桌面资源监控工具：
 ### 下载运行
 
 从 Releases 下载 `ResourcesMonitor-<version>-windows-x64.zip`，可用同名 `.sha256` 校验，解压后运行可执行文件即可。
-配置与历史写在用户配置/数据目录；不写注册表（开机自启选项除外，且可随时关闭）。插件 `password`/`secret` 输入与网页 token 仅保存在当前会话内存，不写入 `settings.json`。若 `settings.json`/`history.json` 损坏无法解析，原文件会先改名为同目录下的 `.corrupt` 后缀保留（不覆盖之前保留的副本），再以默认配置启动，不会被后续保存销毁。
+配置与历史写在用户配置/数据目录；不写注册表（开机自启选项除外，且可随时关闭）。插件 `password`/`secret` 输入与网页 token 仅保存在当前会话内存，不写入 `settings.json`。若 `settings.json`/`history.json` 整体损坏无法解析（不是 JSON 对象），原文件会先改名为同目录下的 `.corrupt` 后缀保留（不覆盖之前保留的副本），再以默认配置启动，不会被后续保存销毁；只是个别字段/条目畸形时则逐字段、逐条降级，其余设置与历史正常加载。
 
 ### 从源码构建
 

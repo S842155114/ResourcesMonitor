@@ -7,45 +7,129 @@ pub struct I18n {
     values: BTreeMap<String, String>,
     fallback: BTreeMap<String, String>,
 }
+/// Canonical form of a configured language code.
+///
+/// The code is matched exactly against the bundled packs and used
+/// as a file name (`assets/lang/<code>.json`), so a hand-edited
+/// settings value like `"ZH"`, `" zh "`, `"zh-CN"` or `"en_US"`
+/// used to miss both the builtin table and the pack file and
+/// silently render the whole UI in English (with the settings
+/// dropdown showing a code no entry matches). Known spellings and
+/// region variants of a bundled language fold to its pack code;
+/// an unknown but filename-safe code is kept as-is so a user-added
+/// pack (`pt-br.json`) still loads; anything else (empty, or
+/// containing path separators / dots, which would read outside
+/// the language directory) falls back to the default.
+pub fn normalize_language(input: &str) -> String {
+    let code = input.trim().to_ascii_lowercase().replace('_', "-");
+    match code.as_str() {
+        "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" | "zh-sg" | "zh-my" => return "zh".into(),
+        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" | "zh-hant-tw" | "zh-hant-hk" => {
+            return "zh-tw".into();
+        }
+        _ => {}
+    }
+    if LANGUAGES.iter().any(|(known, _)| *known == code) {
+        return code;
+    }
+    // Region variant of a bundled language (`en-us`, `ja-jp`, …):
+    // the pack is per language, not per region. `zh-*` is excluded
+    // above because its variants split across two packs.
+    if let Some((base, _)) = code.split_once('-')
+        && base != "zh"
+        && LANGUAGES.iter().any(|(known, _)| *known == base)
+    {
+        return base.to_string();
+    }
+    let safe = !code.is_empty()
+        && code.len() <= 35
+        && !code.starts_with('-')
+        && !code.ends_with('-')
+        && !code.contains("--")
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if safe { code } else { "zh".into() }
+}
+
+/// Merge one language-pack file into `target`, entry by entry.
+///
+/// The pack used to deserialize as `BTreeMap<String, String>` in
+/// one shot, so a single malformed entry — a number, a `null`, a
+/// nested object from a hand edit — failed the whole parse and
+/// every custom translation in the file was silently dropped.
+/// Now only the malformed entries are skipped; blank values are
+/// skipped too, instead of blanking the label they override.
+fn merge_pack(text: &str, target: &mut BTreeMap<String, String>) {
+    let Some(serde_json::Value::Object(object)) = crate::util::parse_json_value(text) else {
+        return;
+    };
+    let entries: BTreeMap<String, String> = object
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let value = value.as_str()?;
+            let key = key.trim();
+            (!key.is_empty() && !value.trim().is_empty())
+                .then(|| (key.to_string(), value.to_string()))
+        })
+        .collect();
+    // Packs key some strings by dotted name (`settings.title`)
+    // while the UI asks for the short alias (`settings`); derive
+    // the alias unless the pack defines it explicitly.
+    for (alias, key) in [
+        ("confirm", "action.confirm"),
+        ("cancel", "action.cancel"),
+        ("save", "action.save"),
+        ("exit", "action.exit"),
+        ("export_csv", "action.export"),
+        ("unavailable", "state.unavailable"),
+        ("settings", "settings.title"),
+        ("language", "settings.language"),
+        ("theme", "settings.theme"),
+        ("opacity", "settings.opacity"),
+        ("refresh", "settings.refresh_interval"),
+        ("always_on_top", "settings.always_on_top"),
+        ("auto_start", "settings.start_with_windows"),
+        ("processes", "process.title"),
+        ("search", "process.search_placeholder"),
+        ("kill_process", "process.end"),
+        ("kill_process_tree", "process.end_tree"),
+        ("plugins", "plugin.title"),
+    ] {
+        if let Some(value) = entries.get(key) {
+            target.insert(alias.into(), value.clone());
+        }
+    }
+    target.extend(entries);
+}
+
 impl I18n {
     pub fn load(language: &str, dir: &Path) -> Self {
-        let fallback = builtin("en");
-        let mut values = builtin(language);
-        for code in [language, "en"] {
-            let path = dir.join(format!("{code}.json"));
-            if let Ok(text) = std::fs::read_to_string(path)
-                && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&text)
-                && code == language
-            {
-                for (alias, key) in [
-                    ("confirm", "action.confirm"),
-                    ("cancel", "action.cancel"),
-                    ("save", "action.save"),
-                    ("exit", "action.exit"),
-                    ("export_csv", "action.export"),
-                    ("unavailable", "state.unavailable"),
-                    ("settings", "settings.title"),
-                    ("language", "settings.language"),
-                    ("theme", "settings.theme"),
-                    ("opacity", "settings.opacity"),
-                    ("refresh", "settings.refresh_interval"),
-                    ("always_on_top", "settings.always_on_top"),
-                    ("auto_start", "settings.start_with_windows"),
-                    ("processes", "process.title"),
-                    ("search", "process.search_placeholder"),
-                    ("kill_process", "process.end"),
-                    ("kill_process_tree", "process.end_tree"),
-                    ("plugins", "plugin.title"),
-                ] {
-                    if let Some(value) = map.get(key) {
-                        values.insert(alias.into(), value.clone());
-                    }
-                }
-                values.extend(map);
-            }
+        let language = normalize_language(language);
+        let mut fallback = builtin("en");
+        // A user-added pack for an unknown code starts empty so
+        // missing keys reach the English fallback below instead of
+        // the builtin English table shadowing it.
+        let mut values = if LANGUAGES.iter().any(|(known, _)| *known == language) {
+            builtin(&language)
+        } else {
+            BTreeMap::new()
+        };
+        // The English pack is the fallback for every other
+        // language, not just a pack of its own: the load loop used
+        // to read `en.json` and then discard it unless English was
+        // selected, so edits to it never showed for keys the
+        // selected pack is missing.
+        if language != "en"
+            && let Ok(text) = crate::util::read_text_file_bounded(&dir.join("en.json"), 1024 * 1024)
+        {
+            merge_pack(&text, &mut fallback);
+        }
+        if let Ok(text) =
+            crate::util::read_text_file_bounded(&dir.join(format!("{language}.json")), 1024 * 1024)
+        {
+            merge_pack(&text, &mut values);
         }
         Self {
-            language: language.to_string(),
+            language,
             values,
             fallback,
         }
@@ -688,5 +772,77 @@ fn builtin(language: &str) -> BTreeMap<String, String> {
             ("metric.mobo.temp", "Motherboard"),
             ("metric.case.fan", "Case Fan"),
         ]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rm-i18n-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn language_codes_normalize_to_a_pack() {
+        for (input, want) in [
+            ("zh", "zh"),
+            ("ZH", "zh"),
+            (" zh ", "zh"),
+            ("zh-CN", "zh"),
+            ("zh_Hans", "zh"),
+            ("zh-TW", "zh-tw"),
+            ("zh-HK", "zh-tw"),
+            ("en_US", "en"),
+            ("ja-JP", "ja"),
+            ("pt-br", "pt-br"),
+            ("", "zh"),
+            ("../en", "zh"),
+            ("a/b", "zh"),
+        ] {
+            assert_eq!(normalize_language(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_pack_entries_degrade_individually() {
+        let dir = pack_dir("malformed");
+        // One number, one null, one blank and one overflow
+        // number (1e999, which used to fail the Value parse and
+        // drop the whole pack) among real entries:
+        // the whole file used to fail to parse, dropping every
+        // custom translation with it.
+        std::fs::write(
+            dir.join("zh.json"),
+            r#"{"settings.title":"我的设置","dashboard":42,"panel":null,"history":"  ","opacity":1e999}"#,
+        )
+        .unwrap();
+        let i18n = I18n::load("ZH", &dir);
+        assert_eq!(i18n.language, "zh");
+        // Dotted key resolves through its derived alias too.
+        assert_eq!(i18n.t("settings"), "我的设置");
+        // Malformed/blank entries keep the builtin text.
+        assert_eq!(i18n.t("dashboard"), "仪表盘");
+        assert_eq!(i18n.t("history"), "历史");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn english_pack_is_the_fallback_for_other_languages() {
+        let dir = pack_dir("fallback");
+        std::fs::write(
+            dir.join("en.json"),
+            r#"{"only.in.english":"Custom fallback","settings.opacity":"My Opacity"}"#,
+        )
+        .unwrap();
+        let i18n = I18n::load("ja", &dir);
+        assert_eq!(i18n.t("only.in.english"), "Custom fallback");
+        // Alias derivation applies to the fallback pack as well
+        // (the ja builtin has no "opacity" entry of its own).
+        assert_eq!(i18n.t("opacity"), "My Opacity");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1108,17 +1108,33 @@ pub fn sensor_bridge(path: &str) -> Vec<SensorReading> {
     let Ok(text) = String::from_utf8(bytes) else {
         return Vec::new();
     };
-    #[derive(serde::Deserialize)]
-    struct Bridge {
-        #[serde(default)]
-        sensors: Vec<BridgeSensor>,
-    }
+    parse_bridge_sensors(&text)
+}
+
+/// Parse the bridge document entry by entry. The bridge is written
+/// by an external exporter script (HWiNFO/LibreHardwareMonitor
+/// shims, PowerShell), and entries routinely arrive imperfect: one
+/// sensor missing its `name`, a value quoted as a string
+/// (`"52.5"` — PowerShell's JSON writer does this for some types),
+/// a placeholder object where a number belongs. Deserializing the
+/// whole document at once made any single such entry fail the
+/// entire parse, so every bridge-only metric (CPU temperature and
+/// power, fans, motherboard) silently went unavailable because of
+/// one unrelated sensor. Now a malformed entry is skipped, a
+/// missing id/name falls back to the other, and a numeric string
+/// is read as the number it names; the rest still land. A sensor
+/// with no usable value is reported unavailable, not medium
+/// confidence in nothing.
+fn parse_bridge_sensors(text: &str) -> Vec<SensorReading> {
     #[derive(serde::Deserialize)]
     struct BridgeSensor {
+        #[serde(default)]
         id: String,
+        #[serde(default)]
         name: String,
         #[serde(default = "default_category")]
         category: String,
+        #[serde(default, deserialize_with = "bridge_value")]
         value: Option<f64>,
         #[serde(default)]
         unit: String,
@@ -1131,24 +1147,50 @@ pub fn sensor_bridge(path: &str) -> Vec<SensorReading> {
     fn default_source() -> String {
         "sensor bridge".into()
     }
-    let Ok(bridge) = serde_json::from_str::<Bridge>(&text) else {
+    fn bridge_value<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(match value {
+            Some(serde_json::Value::Number(n)) => n.as_f64(),
+            Some(serde_json::Value::String(s)) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+        .filter(|v| v.is_finite()))
+    }
+    use serde::Deserialize;
+    let Some(document) = crate::util::parse_json_value(text) else {
         return Vec::new();
     };
-    bridge
-        .sensors
-        .into_iter()
-        .take(4096)
-        .map(|s| {
-            SensorReading::new(
-                s.id,
-                s.name,
+    let Some(entries) = document.get("sensors").and_then(|s| s.as_array()) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| BridgeSensor::deserialize(entry).ok())
+        .filter_map(|s| {
+            let id = s.id.trim();
+            let name = s.name.trim();
+            if id.is_empty() && name.is_empty() {
+                return None;
+            }
+            let confidence = if s.value.is_some() {
+                Confidence::Medium
+            } else {
+                Confidence::Unavailable
+            };
+            Some(SensorReading::new(
+                if id.is_empty() { name } else { id },
+                if name.is_empty() { id } else { name },
                 &s.category,
                 s.value,
                 &s.unit,
                 &s.source,
-                Confidence::Medium,
-            )
+                confidence,
+            ))
         })
+        .take(4096)
         .collect()
 }
 
@@ -2565,6 +2607,49 @@ mod sensor_bridge_tests {
         let sensors = sensor_bridge(path.to_str().unwrap());
         assert_eq!(sensors.len(), 1);
         assert_eq!(sensors[0].value, Some(61.5));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn one_malformed_entry_does_not_sink_the_whole_bridge() {
+        // Exporter scripts emit imperfect entries: a missing name,
+        // a quoted number, a placeholder object as the value, a
+        // non-object row. Each used to fail the whole-document
+        // parse and take every bridge-only metric with it.
+        let path = bridge_file(
+            "mixed",
+            br#"{"sensors":[
+                {"id":"cpu.temp","name":"CPU Temp","value":61.5,"unit":"C"},
+                {"id":"cpu.power","value":"95.0","unit":"W"},
+                {"name":"Case Fan","value":1200,"unit":"RPM"},
+                {"id":"gpu.temp","name":"GPU Temp","value":{"raw":70}},
+                {"id":"mobo.temp","name":"Mobo","value":"inf"},
+                {"id":"vrm.temp","name":"VRM","value":1e999},
+                {"value":42},
+                "not an object",
+                {"id":"bad","name":"Bad","category":7,"value":1}
+            ]}"#,
+        );
+        let sensors = sensor_bridge(path.to_str().unwrap());
+        let by_id = |id: &str| sensors.iter().find(|s| s.id == id);
+        assert_eq!(sensors.len(), 6, "{sensors:?}");
+        assert_eq!(by_id("cpu.temp").unwrap().value, Some(61.5));
+        // Quoted number read as a number; missing name falls back
+        // to the id (and vice versa below).
+        let power = by_id("cpu.power").unwrap();
+        assert_eq!(power.value, Some(95.0));
+        assert_eq!(power.name, "cpu.power");
+        assert_eq!(by_id("Case Fan").unwrap().value, Some(1200.0));
+        // Unusable values stay listed but unavailable, not dropped
+        // with the rest of the bridge.
+        // A numeric overflow value (1e999) used to fail the
+        // Value parse and sink the whole bridge; it now lands
+        // unavailable like the other unusable values.
+        for id in ["gpu.temp", "mobo.temp", "vrm.temp"] {
+            let sensor = by_id(id).unwrap();
+            assert_eq!(sensor.value, None, "{id}");
+            assert_eq!(sensor.confidence, crate::model::Confidence::Unavailable);
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

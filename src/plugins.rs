@@ -176,6 +176,11 @@ pub struct PluginOutput {
 #[derive(Clone, Debug, Default)]
 pub struct PluginResult {
     pub metrics: BTreeMap<String, String>,
+    /// Raw numeric outputs keyed like `metrics`, for alert rules
+    /// and metric tiles: the display strings are formatted
+    /// (`1,234,567`, `65%`, `21.5°C`) and no longer parse as
+    /// numbers, so a rule on a formatted output never fired.
+    pub values: BTreeMap<String, f64>,
     pub labels: BTreeMap<String, String>,
     pub error: Option<String>,
     pub latency_ms: u128,
@@ -206,6 +211,37 @@ pub struct PluginEngine {
 fn validate_template(template: &PluginTemplate) -> Result<(), String> {
     if template.id.trim().is_empty() {
         return Err("missing plugin id".into());
+    }
+    // Input and output keys are identities, not labels: inputs are
+    // stored by (plugin, key) and substituted as `{{input.<key>}}`,
+    // outputs become the metric `plugin.<id>.<key>` and share the
+    // extract-variable namespace. A duplicate therefore cannot
+    // both work — the second input overwrote the first in the
+    // variable map (two Settings fields editing one stored value,
+    // one of them possibly the secret declaration), and the second
+    // output overwrote the first in the extract map and the metric
+    // map, so one declared output silently never rendered. An
+    // empty key is worse: `{{input.}}` / `plugin.<id>.` match
+    // nothing a template or rule would name. Reject both at load
+    // time, where the file and reason are listed in Settings,
+    // instead of letting the plugin run half-declared.
+    let mut input_keys = BTreeSet::new();
+    for input in &template.inputs {
+        if input.key.is_empty() {
+            return Err("plugin input with empty key".into());
+        }
+        if !input_keys.insert(&input.key) {
+            return Err(format!("duplicate plugin input key: {}", input.key));
+        }
+    }
+    let mut output_keys = BTreeSet::new();
+    for output in &template.outputs {
+        if output.key.is_empty() {
+            return Err("plugin output with empty key".into());
+        }
+        if !output_keys.insert(&output.key) {
+            return Err(format!("duplicate plugin output key: {}", output.key));
+        }
     }
     match template.execution.kind.as_str() {
         "http" | "api_json" | "api_text" => {
@@ -238,6 +274,11 @@ impl PluginEngine {
         let mut templates: Vec<PluginTemplate> = Vec::new();
         let mut load_errors: Vec<String> = Vec::new();
         for dir in dirs {
+            // Ids already provided by this directory, to tell a
+            // deliberate override (a later directory shadowed by an
+            // earlier one) from two files in the same folder
+            // claiming one identity.
+            let mut dir_ids: BTreeSet<String> = BTreeSet::new();
             let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };
@@ -254,17 +295,52 @@ impl PluginEngine {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                let template = std::fs::read_to_string(&path)
+                let template = crate::util::read_text_file_bounded(&path, 1024 * 1024)
                     .map_err(|e| e.to_string())
                     .and_then(|text| {
                         serde_json::from_str::<PluginTemplate>(&text).map_err(|e| e.to_string())
                     })
-                    .and_then(|template| validate_template(&template).map(|()| template));
+                    .and_then(|mut template| {
+                        // Identity keys are matched exactly (template
+                        // expressions are trimmed, stored inputs and
+                        // metric keys are not), so a hand-edited
+                        // `" city "` would never substitute or match
+                        // a rule. Trim before validating, which also
+                        // makes `"temp"` vs `" temp "` the duplicate
+                        // it effectively is. The plugin id is an
+                        // identity too (enabled state, stored inputs
+                        // and `plugin.<id>.<key>` metrics key on it),
+                        // so it gets the same treatment.
+                        template.id = template.id.trim().to_string();
+                        for input in &mut template.inputs {
+                            input.key = input.key.trim().to_string();
+                        }
+                        for output in &mut template.outputs {
+                            output.key = output.key.trim().to_string();
+                        }
+                        validate_template(&template).map(|()| template)
+                    });
                 match template {
                     Ok(template) => {
-                        if let Some(existing) = templates.iter_mut().find(|t| t.id == template.id) {
-                            *existing = template;
-                        } else {
+                        // First directory wins, like themes: callers
+                        // pass the user's config directory first and
+                        // the bundled asset directories after, so a
+                        // plugin the user copied there and edited
+                        // shadows the bundled one. Replacing on a
+                        // later duplicate — the old behaviour — ran
+                        // the bundled declaration instead and the
+                        // user's edit silently did nothing. Two
+                        // files in the *same* directory claiming one
+                        // id are not an override but a mistake (the
+                        // alphabetically later file used to win
+                        // without a word), so that one is listed as
+                        // a load error and the first file stands.
+                        if !dir_ids.insert(template.id.clone()) {
+                            if load_errors.len() < 50 {
+                                load_errors
+                                    .push(format!("{name}: duplicate plugin id: {}", template.id));
+                            }
+                        } else if !templates.iter().any(|t| t.id == template.id) {
                             templates.push(template);
                         }
                     }
@@ -306,8 +382,9 @@ impl PluginEngine {
         enabled: &BTreeMap<String, bool>,
         inputs: &BTreeMap<String, BTreeMap<String, String>>,
         intervals: &BTreeMap<String, u64>,
-    ) -> BTreeMap<String, String> {
+    ) -> (BTreeMap<String, String>, BTreeMap<String, f64>) {
         let mut metrics = BTreeMap::new();
+        let mut values = BTreeMap::new();
         for template in self.templates.clone() {
             if !enabled.get(&template.id).copied().unwrap_or(false) {
                 // Drop the stale result too: the caller surfaces every
@@ -358,9 +435,10 @@ impl PluginEngine {
             }
             if let Some(result) = self.results.get(&template.id) {
                 metrics.extend(result.metrics.clone());
+                values.extend(result.values.clone());
             }
         }
-        metrics
+        (metrics, values)
     }
     fn execute(
         &mut self,
@@ -463,6 +541,9 @@ impl PluginEngine {
                 for item in &template.outputs {
                     let raw = render_plugin_output(item, &vars);
                     let key = format!("plugin.{}.{}", template.id, item.key);
+                    if let Some(value) = numeric_plugin_output(item, &vars, &raw) {
+                        output.values.insert(key.clone(), value);
+                    }
                     output.metrics.insert(key.clone(), raw);
                     output.labels.insert(
                         key,
@@ -485,7 +566,7 @@ impl PluginEngine {
         execution_timeout_seconds: u64,
         optional_extract: &BTreeSet<String>,
     ) -> Result<(), String> {
-        let url = render_template(&step.url, vars);
+        let url = render_url_template(&step.url, vars);
         let cache_key = request_cache_key(step, &url, vars);
         let cached = if step.cache_minutes > 0 {
             cache_lookup(&self.cache, cache_key, Instant::now())
@@ -504,7 +585,7 @@ impl PluginEngine {
                     // interval (60 s) far below cache_minutes the entry
                     // never expired and the plugin showed its first
                     // response for the life of the process.
-                    let ttl = Duration::from_secs(step.cache_minutes.saturating_mul(60));
+                    let ttl = cache_ttl(step.cache_minutes);
                     cache_store(
                         &mut self.cache,
                         cache_key,
@@ -560,8 +641,21 @@ fn extract_step_values(
             }
         }
     } else {
-        let json: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| format!("invalid JSON response: {e}"))?;
+        // One overflow number (`1e999`, valid JSON) anywhere in the
+        // response — even in a field no output reads — used to fail
+        // the whole-document `Value` parse ("number out of range")
+        // before any per-output degrade could run, so every output
+        // of the plugin errored instead of just the impossible one.
+        // Retry through the shared overflow-neutralizing parser: the
+        // overflow field becomes `null`, an output reading it falls
+        // back (an explicit extract gets ""), and the rest extract
+        // normally. A response that still does not parse reports the
+        // original serde error.
+        let json: serde_json::Value = match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(e) => crate::util::parse_json_value(text)
+                .ok_or_else(|| format!("invalid JSON response: {e}"))?,
+        };
         for (key, path) in &step.extract {
             let rendered_path = render_template(path, vars);
             match extract_json(&json, &rendered_path) {
@@ -622,6 +716,42 @@ fn render_plugin_output(item: &PluginOutput, vars: &BTreeMap<String, String>) ->
         }
     }
     rendered
+}
+
+/// Raw numeric value of one output, for alert rules and metric
+/// tiles. Taken from the extracted variable before formatting:
+/// parsing the display string back fails for every formatted
+/// output (`1,234,567`, `65%`, `21.5°C`, `1.5 KiB`), so rules on
+/// the bundled weather/GitHub outputs silently never fired once
+/// `format`/`unit` rendering landed. `bytes`/`duration` keep their
+/// raw count (bytes / seconds), matching the extracted value a
+/// threshold would be written against. A `format_val` template is
+/// author-controlled text, so only a plain-number rendering counts
+/// (as it did when the display string was parsed); `date`/`text`
+/// outputs and fallbacks carry no numeric value.
+fn numeric_plugin_output(
+    item: &PluginOutput,
+    vars: &BTreeMap<String, String>,
+    rendered: &str,
+) -> Option<f64> {
+    if !item.format_val.is_empty() {
+        return parse_plain_number(rendered);
+    }
+    match item.format_kind.trim().to_ascii_lowercase().as_str() {
+        "date" | "text" => None,
+        _ => vars.get(&item.key).and_then(|v| parse_plain_number(v)),
+    }
+}
+
+/// Parse a plain number as extracted from an API: surrounding
+/// whitespace, thousands separators and one trailing `%` are
+/// tolerated (a humidity extracted as `65%` is 65, as displayed);
+/// anything else — units, `N/A`, non-finite — is not a number.
+fn parse_plain_number(raw: &str) -> Option<f64> {
+    let text = raw.trim();
+    let text = text.strip_suffix('%').unwrap_or(text).trim_end();
+    let cleaned: String = text.chars().filter(|c| *c != ',').collect();
+    cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Format one extracted value by its declared `format` kind. A value
@@ -781,6 +911,17 @@ fn cache_lookup(
         .filter(|(expiry, _)| now < *expiry)
         .map(|(_, text)| text.clone())
 }
+/// Longest a declared `cache_minutes` may keep a response: a week,
+/// already far beyond the one-day poll-interval cap. The declared
+/// value is plugin-controlled and was otherwise unbounded — the
+/// saturating multiply only moved the overflow into
+/// `now + ttl`, which panics on an absurd declaration (a hand-edited
+/// `cache_minutes` with a few extra zeros) and takes the poll
+/// thread down with it, instead of caching for a long time.
+const MAX_CACHE_MINUTES: u64 = 7 * 24 * 60;
+fn cache_ttl(cache_minutes: u64) -> Duration {
+    Duration::from_secs(cache_minutes.min(MAX_CACHE_MINUTES) * 60)
+}
 /// Store a freshly fetched response expiring `ttl` from `now`,
 /// dropping already-expired entries so unique URLs (timestamps,
 /// rotating tokens in the query) cannot accumulate without bound.
@@ -792,7 +933,13 @@ fn cache_store(
     ttl: Duration,
 ) {
     cache.retain(|_, (expiry, _)| now < *expiry);
-    cache.insert(key, (now + ttl, text));
+    // `checked_add` as a second line of defence: an expiry that
+    // cannot be represented falls back to the cap instead of
+    // panicking the poll thread.
+    let expiry = now
+        .checked_add(ttl)
+        .unwrap_or_else(|| now + cache_ttl(MAX_CACHE_MINUTES));
+    cache.insert(key, (expiry, text));
 }
 
 /// Labels of required inputs with no usable value (defaults count,
@@ -902,6 +1049,12 @@ fn fetch(
         let mut builder = ureq::Agent::config_builder()
             .tls_config(crate::util::tls_config())
             .timeout_global(Some(remaining))
+            // Status handling is manual below: ureq's default turns
+            // 4xx/5xx into an error before the body can be read, so
+            // the API's own explanation ("Bad credentials", a rate
+            // limit reset time, a validation message) was discarded
+            // and the user saw only "http status: 401".
+            .http_status_as_error(false)
             .max_redirects(0);
         if let Some(proxy) = &proxy {
             builder = builder.proxy(Some(proxy.clone()));
@@ -974,6 +1127,21 @@ fn fetch(
                 continue;
             }
         }
+        if !(200..300).contains(&status) {
+            // An error status (or a redirect with no Location to
+            // follow): report it with a short excerpt of the body,
+            // which is where APIs put the actual reason. Only the
+            // first few KiB are read — the excerpt is truncated far
+            // below that, and an error page must not make the step
+            // download megabytes just to fail.
+            let mut bytes = Vec::new();
+            let _ = response
+                .body_mut()
+                .as_reader()
+                .take(4096)
+                .read_to_end(&mut bytes);
+            return Err(http_error_message(status, &String::from_utf8_lossy(&bytes)));
+        }
         let mut bytes = Vec::new();
         response
             .body_mut()
@@ -987,6 +1155,27 @@ fn fetch(
         return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
     unreachable!("redirect loop returns or errors within 4 hops")
+}
+/// Error text for a non-success plugin response: the status plus a
+/// one-line excerpt of the body. APIs explain themselves in the
+/// body (`{"message":"Bad credentials"}`, a rate-limit notice), and
+/// that explanation used to be discarded by ureq's status-as-error
+/// default, leaving "http status: 401" as the whole diagnosis.
+/// Whitespace is collapsed so an HTML error page stays one line in
+/// the warnings list, and the excerpt is capped so it cannot flood
+/// the status line (or the snapshot warnings the web API serves).
+fn http_error_message(status: u16, body: &str) -> String {
+    const MAX_EXCERPT_CHARS: usize = 200;
+    let excerpt: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if excerpt.is_empty() {
+        return format!("http status: {status}");
+    }
+    let truncated = excerpt.chars().count() > MAX_EXCERPT_CHARS;
+    let mut excerpt: String = excerpt.chars().take(MAX_EXCERPT_CHARS).collect();
+    if truncated {
+        excerpt.push('…');
+    }
+    format!("http status: {status}: {excerpt}")
 }
 /// Whether following this redirect converts the request to a bodyless
 /// GET: 303 always (except HEAD, unsupported here), 301/302 only for
@@ -1088,6 +1277,54 @@ fn ip_is_blocked(ip: std::net::IpAddr) -> bool {
     }
 }
 pub fn render_template(template: &str, vars: &BTreeMap<String, String>) -> String {
+    render_template_inner(template, vars, false)
+}
+
+/// Render a plugin step URL. The guide promises placeholders are
+/// substituted with URL-encoding in the URL (verbatim in headers
+/// and body), but the plain renderer was used for all three: an
+/// input like a city `New York` made the URL unparseable, and one
+/// containing `&`, `#` or `/` silently injected extra query
+/// parameters, a fragment, or extra path segments into the
+/// declared request (`?city={{input.city}}` with
+/// `x&units=imperial`). Embedded placeholder values are now
+/// percent-encoded as one URL component. A template that is a
+/// single placeholder and nothing else is a whole-URL input (the
+/// bundled weather/universal-api `{{input.endpoint}}`), which must
+/// stay verbatim or its scheme and query would be encoded away.
+fn render_url_template(template: &str, vars: &BTreeMap<String, String>) -> String {
+    let trimmed = template.trim();
+    let whole_url = trimmed
+        .strip_prefix("{{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+        .is_some_and(|expr| !expr.contains("{{") && !expr.contains("}}"));
+    if whole_url {
+        render_template(trimmed, vars)
+    } else {
+        render_template_inner(template, vars, true)
+    }
+}
+
+/// Percent-encode one substituted value as a single URL component:
+/// only RFC 3986 unreserved characters pass through.
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn render_template_inner(
+    template: &str,
+    vars: &BTreeMap<String, String>,
+    encode_values: bool,
+) -> String {
     let mut out = String::new();
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
@@ -1115,7 +1352,12 @@ pub fn render_template(template: &str, vars: &BTreeMap<String, String>) -> Strin
                 break;
             }
         }
-        out.push_str(&value.unwrap_or_default());
+        let value = value.unwrap_or_default();
+        if encode_values {
+            out.push_str(&percent_encode_component(&value));
+        } else {
+            out.push_str(&value);
+        }
         rest = &after[end + 2..];
     }
     out.push_str(rest);
@@ -1242,6 +1484,45 @@ mod tests {
         assert!(validate_public_url("http://127.0.0.1/x").is_err());
     }
     #[test]
+    fn url_placeholders_are_encoded_but_whole_url_inputs_are_not() {
+        // The guide promises URL-encoding for placeholders in the
+        // URL; the plain renderer let a city with a space break the
+        // URL and `&`/`#`/`/` in an input inject query parameters,
+        // a fragment, or path segments into the declared request.
+        let vars = BTreeMap::from([
+            ("input.city".into(), "New York&units=imperial#x".into()),
+            ("input.owner".into(), "a/b".into()),
+            (
+                "input.endpoint".into(),
+                "https://api.example.com/v1?city=Beijing&units=metric".into(),
+            ),
+        ]);
+        assert_eq!(
+            render_url_template("https://api.example.com/w?city={{input.city}}", &vars),
+            "https://api.example.com/w?city=New%20York%26units%3Dimperial%23x"
+        );
+        assert_eq!(
+            render_url_template("https://api.github.com/repos/{{input.owner}}/r", &vars),
+            "https://api.github.com/repos/a%2Fb/r"
+        );
+        // A whole-URL placeholder (bundled weather/universal-api)
+        // stays verbatim, as do headers/body via render_template.
+        assert_eq!(
+            render_url_template("{{input.endpoint}}", &vars),
+            "https://api.example.com/v1?city=Beijing&units=metric"
+        );
+        assert_eq!(
+            render_template("{{input.city}}", &vars),
+            "New York&units=imperial#x"
+        );
+        // Non-ASCII encodes as UTF-8 bytes; unreserved stays literal.
+        let vars = BTreeMap::from([("input.city".into(), "北京-1_2.3~".into())]);
+        assert_eq!(
+            render_url_template("https://x.example/?c={{input.city}}", &vars),
+            "https://x.example/?c=%E5%8C%97%E4%BA%AC-1_2.3~"
+        );
+    }
+    #[test]
     fn extract_json_nested_indexes_and_malformed_paths() {
         let json = serde_json::json!({"matrix": [[1, 2], [3, 4]], "a": [{"b": 3}]});
         // Consecutive indexes address nested arrays. The old parser
@@ -1349,6 +1630,26 @@ mod tests {
         assert_eq!(cache_lookup(&cache, 8, t0 + ttl).as_deref(), Some("second"));
     }
     #[test]
+    fn absurd_cache_minutes_cannot_panic_the_poll_thread() {
+        // cache_minutes is plugin-declared and unbounded in JSON; a
+        // huge value used to overflow `now + ttl` and panic instead
+        // of caching. It now caps at a week, and even a directly
+        // unrepresentable TTL stores a capped expiry.
+        assert_eq!(cache_ttl(30), Duration::from_secs(30 * 60));
+        assert_eq!(
+            cache_ttl(u64::MAX),
+            Duration::from_secs(MAX_CACHE_MINUTES * 60)
+        );
+        let mut cache = BTreeMap::new();
+        let t0 = Instant::now();
+        cache_store(&mut cache, 7, "first".into(), t0, Duration::MAX);
+        assert_eq!(cache_lookup(&cache, 7, t0).as_deref(), Some("first"));
+        assert_eq!(
+            cache_lookup(&cache, 7, t0 + cache_ttl(MAX_CACHE_MINUTES)),
+            None
+        );
+    }
+    #[test]
     fn response_cache_key_covers_rendered_body_and_headers() {
         let step = |body: &str, token: &str| PluginStep {
             id: String::new(),
@@ -1406,6 +1707,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn http_error_message_keeps_the_api_explanation() {
+        // The body's own reason survives, on one line.
+        assert_eq!(
+            http_error_message(401, "{\"message\":\"Bad credentials\"}"),
+            "http status: 401: {\"message\":\"Bad credentials\"}"
+        );
+        assert_eq!(
+            http_error_message(429, "rate limit\n  exceeded\tfor user"),
+            "http status: 429: rate limit exceeded for user"
+        );
+        // An empty/blank body is just the status, as before.
+        assert_eq!(http_error_message(404, ""), "http status: 404");
+        assert_eq!(http_error_message(404, "  \n "), "http status: 404");
+        // A long error page is capped, multi-byte safe.
+        let long = "错".repeat(500);
+        let message = http_error_message(500, &long);
+        assert!(message.starts_with("http status: 500: "));
+        assert!(message.ends_with('…'));
+        assert_eq!(
+            message.chars().count(),
+            "http status: 500: ".chars().count() + 201
+        );
+    }
     #[test]
     fn redirect_body_rules() {
         assert!(redirect_drops_body(303, "POST"));
@@ -1564,8 +1889,9 @@ mod tests {
             results: BTreeMap::new(),
         };
         let enabled = BTreeMap::from([("t".to_string(), true)]);
-        let metrics = engine.poll(&enabled, &BTreeMap::new(), &BTreeMap::new());
+        let (metrics, values) = engine.poll(&enabled, &BTreeMap::new(), &BTreeMap::new());
         assert!(metrics.is_empty());
+        assert!(values.is_empty());
         assert!(engine.last_run.is_empty());
         let error = engine.results["t"].error.as_deref().unwrap();
         assert!(error.contains("not configured"), "{error}");
@@ -1655,6 +1981,44 @@ mod tests {
         assert_eq!(extracted.get("body").map(String::as_str), Some("hello"));
         assert!(!extracted.contains_key("field"));
         assert!(extract_step_values(&text_step, "hello", &vars, &BTreeSet::new()).is_err());
+    }
+
+    #[test]
+    fn overflow_number_in_response_degrades_one_output_not_the_plugin() {
+        // `1e999` is valid JSON but overflows f64, so serde's Value
+        // parse rejects the whole response ("number out of range")
+        // even when the overflow sits in a field nobody extracts.
+        // Every output used to error; now the overflow field alone
+        // becomes null — its output falls back, the rest extract.
+        let step = step_with_extract(
+            "json",
+            &[
+                ("temperature", "$.temperature"),
+                ("score", "$.score"),
+                ("needed", "$.needed"),
+            ],
+        );
+        let optional: BTreeSet<String> = ["temperature", "score"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let vars = BTreeMap::new();
+        let extracted = extract_step_values(
+            &step,
+            r#"{"temperature": 21.5, "score": 1e999, "needed": "ok", "unread": -1e999}"#,
+            &vars,
+            &optional,
+        )
+        .unwrap();
+        assert_eq!(
+            extracted.get("temperature").map(String::as_str),
+            Some("21.5")
+        );
+        assert!(!extracted.contains_key("score"));
+        assert_eq!(extracted.get("needed").map(String::as_str), Some("ok"));
+
+        // A genuinely invalid response still errors as before.
+        assert!(extract_step_values(&step, "{broken", &vars, &optional).is_err());
     }
 
     #[test]
@@ -1764,6 +2128,69 @@ mod tests {
     }
 
     #[test]
+    fn formatted_outputs_keep_their_raw_numeric_value() {
+        // Alert rules read the numeric value, not the display
+        // string: once format/unit rendering landed, `21.5°C`,
+        // `65%` and `1,234,567` no longer parsed as numbers and a
+        // rule on any bundled plugin output silently never fired.
+        let numeric = |json: &str, value: &str| {
+            let output: PluginOutput = serde_json::from_str(json).unwrap();
+            let vars = BTreeMap::from([(output.key.clone(), value.to_string())]);
+            let rendered = render_plugin_output(&output, &vars);
+            (rendered, numeric_plugin_output(&output, &vars, ""))
+        };
+        assert_eq!(
+            numeric(
+                r#"{"key":"temperature","format":"number","unit":"°C"}"#,
+                "21.5"
+            ),
+            ("21.5°C".into(), Some(21.5))
+        );
+        assert_eq!(
+            numeric(r#"{"key":"humidity","format":"percent"}"#, "65%").1,
+            Some(65.0)
+        );
+        assert_eq!(
+            numeric(r#"{"key":"stars","format":"number"}"#, "1234567"),
+            ("1,234,567".into(), Some(1234567.0))
+        );
+        // bytes/duration thresholds are written against the raw
+        // count, not the humanized display.
+        assert_eq!(
+            numeric(r#"{"key":"size","format":"bytes"}"#, "1536").1,
+            Some(1536.0)
+        );
+        assert_eq!(
+            numeric(r#"{"key":"uptime","format":"duration"}"#, "3661").1,
+            Some(3661.0)
+        );
+        // date/text and non-numeric values carry no numeric value,
+        // and a missing value (fallback) is not data either.
+        assert_eq!(
+            numeric(r#"{"key":"updated_at","format":"date"}"#, "1798440120").1,
+            None
+        );
+        assert_eq!(
+            numeric(r#"{"key":"language","format":"text"}"#, "Rust").1,
+            None
+        );
+        assert_eq!(
+            numeric(r#"{"key":"stars","format":"number"}"#, "N/A").1,
+            None
+        );
+        let output: PluginOutput =
+            serde_json::from_str(r#"{"key":"temperature","format":"number","unit":"°C"}"#).unwrap();
+        assert_eq!(numeric_plugin_output(&output, &BTreeMap::new(), "—"), None);
+        // A format_val template counts only when it renders a plain
+        // number, as when the display string itself was parsed.
+        let output: PluginOutput =
+            serde_json::from_str(r#"{"key":"stars","format_val":"{{stars}}"}"#).unwrap();
+        let vars = BTreeMap::from([("stars".to_string(), "7".to_string())]);
+        assert_eq!(numeric_plugin_output(&output, &vars, "7"), Some(7.0));
+        assert_eq!(numeric_plugin_output(&output, &vars, "7 stars"), None);
+    }
+
+    #[test]
     fn invalid_plugin_files_are_reported_not_silently_dropped() {
         // Loading used to swallow read/parse failures, so a typo in
         // a hand-written plugin made it vanish from Settings with
@@ -1818,6 +2245,110 @@ mod tests {
         // A missing directory is not an error (first run).
         let engine = PluginEngine::load(&[Path::new("/nonexistent-rm-plugins")]);
         assert!(engine.templates.is_empty() && engine.load_errors.is_empty());
+    }
+
+    #[test]
+    fn duplicate_or_empty_plugin_keys_are_rejected_at_load() {
+        // Keys are identities: a duplicate input shares one stored
+        // value between two Settings fields, and a duplicate output
+        // overwrites the first in the extract/metric maps so it
+        // silently never renders. Both must surface as load errors
+        // instead. Padded keys are trimmed first (template
+        // expressions are trimmed, so `" city "` could never
+        // substitute), which also makes `"temp"` vs `" temp "` a
+        // duplicate.
+        let dir = std::env::temp_dir().join(format!("rm-plugin-keys-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &str| std::fs::write(dir.join(name), body).unwrap();
+        write(
+            "dup-input.json",
+            r#"{"id":"dup-input","execution":{"type":"http","url":"https://example.com"},
+                "inputs":[{"key":"city"},{"key":" city "}],"outputs":[]}"#,
+        );
+        write(
+            "dup-output.json",
+            r#"{"id":"dup-output","execution":{"type":"http","url":"https://example.com"},
+                "outputs":[{"key":"temp","path":"$.a"},{"key":"temp","path":"$.b"}]}"#,
+        );
+        write(
+            "empty-key.json",
+            r#"{"id":"empty-key","execution":{"type":"http","url":"https://example.com"},
+                "outputs":[{"key":"  ","path":"$.a"}]}"#,
+        );
+        write(
+            "padded.json",
+            r#"{"id":"padded","execution":{"type":"http","url":"https://example.com"},
+                "inputs":[{"key":" city "}],
+                "outputs":[{"key":" temp ","path":"$.a"}]}"#,
+        );
+        let engine = PluginEngine::load(&[dir.as_path()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(engine.templates.len(), 1, "{:?}", engine.load_errors);
+        assert_eq!(engine.templates[0].inputs[0].key, "city");
+        assert_eq!(engine.templates[0].outputs[0].key, "temp");
+        assert_eq!(engine.load_errors.len(), 3, "{:?}", engine.load_errors);
+        for expected in [
+            "duplicate plugin input key: city",
+            "duplicate plugin output key: temp",
+            "plugin output with empty key",
+        ] {
+            assert!(
+                engine.load_errors.iter().any(|e| e.contains(expected)),
+                "missing {expected:?} in {:?}",
+                engine.load_errors
+            );
+        }
+    }
+
+    #[test]
+    fn first_plugin_directory_wins_and_same_dir_duplicate_ids_are_reported() {
+        // Callers pass the user's config directory first and the
+        // bundled asset directories after. A later duplicate used to
+        // replace the earlier template, so copying a bundled plugin
+        // into the user folder and editing it silently did nothing —
+        // the bundled declaration still ran. First directory wins
+        // (like themes); two files in the same directory claiming
+        // one id are a mistake, not an override, and are listed.
+        // The id is trimmed first, so `" weather "` is the same
+        // identity as `weather`, not a second plugin whose enabled
+        // state and metrics carry spaces.
+        let base = std::env::temp_dir().join(format!("rm-plugin-dirs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let user = base.join("user");
+        let bundled = base.join("bundled");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&bundled).unwrap();
+        let plugin = |name: &str| {
+            format!(
+                r#"{{"id":" weather ","meta":{{"name":"{name}"}},"execution":{{"type":"http","url":"https://example.com"}},"outputs":[]}}"#
+            )
+        };
+        std::fs::write(user.join("weather.json"), plugin("User weather")).unwrap();
+        std::fs::write(bundled.join("weather.json"), plugin("Bundled weather")).unwrap();
+        std::fs::write(
+            bundled.join("extra.json"),
+            r#"{"id":"extra","meta":{"name":"Extra"},"execution":{"type":"http","url":"https://example.com"},"outputs":[]}"#,
+        )
+        .unwrap();
+        // Same-directory duplicate: alphabetically later file loses
+        // and is reported instead of silently winning.
+        std::fs::write(bundled.join("z-weather-copy.json"), plugin("Copy weather")).unwrap();
+        let engine = PluginEngine::load(&[user.as_path(), bundled.as_path()]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(engine.templates.len(), 2, "{:?}", engine.load_errors);
+        let weather = engine
+            .templates
+            .iter()
+            .find(|t| t.id == "weather")
+            .expect("trimmed id");
+        assert_eq!(weather.meta.name, "User weather");
+        assert_eq!(engine.load_errors.len(), 1, "{:?}", engine.load_errors);
+        assert!(
+            engine.load_errors[0].contains("duplicate plugin id: weather"),
+            "{:?}",
+            engine.load_errors
+        );
     }
 
     #[test]

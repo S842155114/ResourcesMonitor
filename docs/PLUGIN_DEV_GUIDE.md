@@ -52,7 +52,12 @@ A plugin file is a single JSON object with five top-level sections:
 
 - Required. Lowercase kebab-case (`a-z`, `0-9`, `-`), unique across installed
   plugins, stable across versions (user settings and layout refer to it).
+  Surrounding whitespace is trimmed.
 - Must match the file name: `assets/plugins/<id>.json`.
+- A plugin in the user plugins folder shadows a bundled plugin with the
+  same `id` (first folder wins), so copying a bundled example there and
+  editing it takes effect. Two files in the same folder claiming one
+  `id` are rejected at load with the reason listed in Settings.
 
 ### `meta`
 
@@ -92,7 +97,7 @@ execution template as `{{input.<key>}}`.
 
 | Field | Notes |
 | --- | --- |
-| `key` | Identifier used in templates: `{{input.owner}}`. |
+| `key` | Identifier used in templates: `{{input.owner}}`. Must be non-empty and unique among the plugin's inputs (surrounding whitespace is trimmed); duplicates are rejected at load. |
 | `label` | Shown in Settings. Say what the value is and where to get it. |
 | `type` | `string`, `number`, `boolean`, `secret`, or `select` (with `options`). |
 | `required` | If true and unset, the plugin tile shows "not configured" instead of fetching. |
@@ -125,6 +130,9 @@ Exactly one execution block. Supported types are `http`, `api_json`, `api_text`,
 - `method`: `GET` or `POST` (POST may carry a `body` template string).
 - `url` / `headers` / `body`: templates; `{{input.<key>}}` placeholders are
   substituted with URL-encoding in the URL and verbatim in headers/body.
+  The one exception is a URL that is a single placeholder and nothing
+  else (`"url": "{{input.endpoint}}"`): that is a whole-URL input and is
+  used verbatim, scheme and query included.
   Empty optional inputs remove the whole header if the header value becomes
   empty after substitution (so an unset token sends no `Authorization`).
 - Only the declared URL template is ever contacted. Redirects are followed up
@@ -145,7 +153,7 @@ Each output becomes one row/tile value.
 
 | Field | Notes |
 | --- | --- |
-| `key` | Stable identifier for the value. |
+| `key` | Stable identifier for the value. Must be non-empty and unique among the plugin's outputs (surrounding whitespace is trimmed); duplicates are rejected at load. |
 | `label` | Display label. |
 | `path` | JSON path into the response (`$.stargazers_count`, `$.items[0].name`). For `text` responses, omit `path` to use the whole body (trimmed). |
 | `format` | `text`, `number`, `bytes`, `percent`, `duration`, or `date`. Controls unit formatting only: `number` thousands-groups (`1,234,567`), `percent` appends `%`, `bytes` humanizes a byte count (`1.5 KiB`), `duration` renders seconds as `HH:MM:SS`, and `date` renders an ISO timestamp as `YYYY-MM-DD HH:MM` (an epoch-seconds/milliseconds integer as UTC). A value that does not parse as the declared kind is shown verbatim. |

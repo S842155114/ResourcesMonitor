@@ -288,6 +288,15 @@ pub struct Snapshot {
     pub sensors: Vec<SensorReading>,
     pub processes: Vec<ProcessInfo>,
     pub plugin_metrics: BTreeMap<String, String>,
+    /// Raw numeric plugin outputs, keyed like `plugin_metrics`.
+    /// The display strings are formatted for humans (`1,234,567`,
+    /// `65%`, `21.5°C`, `1.5 KiB`), so alert rules and metric tiles
+    /// cannot recover the value by parsing them — every formatted
+    /// output used to read as unavailable to `metric_value` and a
+    /// rule on it silently never fired. Only outputs whose raw
+    /// value is a finite number appear here.
+    #[serde(default)]
+    pub plugin_metric_values: BTreeMap<String, f64>,
     pub warnings: Vec<String>,
 }
 impl Default for Snapshot {
@@ -318,6 +327,7 @@ impl Default for Snapshot {
             sensors: vec![],
             processes: vec![],
             plugin_metrics: BTreeMap::new(),
+            plugin_metric_values: BTreeMap::new(),
             warnings: vec![],
         }
     }
@@ -403,12 +413,20 @@ impl Snapshot {
                 .map(|v| v as f64),
             "mobo.temp" => self.motherboard_temperature_c.map(|v| v as f64),
             "case.fan" => self.case_fan_rpm.map(|v| v as f64),
-            _ => self.plugin_metrics.get(key).and_then(|v| v.parse().ok()),
+            // Raw numeric value first; the display string is only a
+            // fallback for outputs that carried no numeric value
+            // (a plain-number `format_val` template, older data).
+            _ => self
+                .plugin_metric_values
+                .get(key)
+                .copied()
+                .or_else(|| self.plugin_metrics.get(key).and_then(|v| v.parse().ok())),
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HistoryPoint {
     pub timestamp_unix_ms: i64,
     pub cpu_percent: f32,
@@ -540,6 +558,14 @@ mod tests {
         assert_eq!(snap.metric_value("plugin.x.b"), None);
         assert_eq!(snap.metric_value("plugin.x.c"), None);
         assert_eq!(snap.metric_value("plugin.x.d"), Some(42.5));
+        // A formatted display string (`21.5°C`) does not parse;
+        // the raw numeric value carried alongside it is what
+        // alert rules and metric tiles read.
+        snap.plugin_metrics
+            .insert("plugin.weather.temperature".into(), "21.5°C".into());
+        snap.plugin_metric_values
+            .insert("plugin.weather.temperature".into(), 21.5);
+        assert_eq!(snap.metric_value("plugin.weather.temperature"), Some(21.5));
     }
 
     #[test]

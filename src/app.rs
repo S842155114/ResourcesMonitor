@@ -134,6 +134,10 @@ pub struct ResourcesApp {
     /// or not — constant disk writes (and SSD wear) from a monitor
     /// whose whole point is to sit idle in the corner.
     settings_dirty: bool,
+    /// When the settings page last changed something whose write to
+    /// disk is debounced (see `queue_settings_save`); `None` when no
+    /// debounced write is pending.
+    settings_change_at: Option<Instant>,
     /// Last window geometry actually sent to the OS. Geometry commands
     /// are only re-sent when the target changes (mode switch, panel
     /// metric count, monitor size, …); sending `InnerSize` every frame
@@ -184,6 +188,22 @@ fn history_sync_due(last: Option<(Instant, usize)>, now: Instant, len: usize) ->
             len < synced_len || now.duration_since(at) >= WEB_HISTORY_SYNC_INTERVAL
         }
     }
+}
+
+/// Quiet period before a settings-page change is written to disk.
+/// Sliders and colour pickers report `changed` on every frame of a
+/// drag, and the settings page used to answer each one with a full
+/// save: serialize, write the temp file, fsync, rename — plus an
+/// i18n reload from disk — dozens of times per drag, stuttering
+/// exactly the opacity/scale preview being dragged and wearing the
+/// disk the periodic-save fix already tried to spare. Changes now
+/// apply in memory (and to the collector) immediately and only the
+/// write waits for this long without further changes; the Save
+/// button and exit still write at once.
+const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
+
+fn settings_save_due(change_at: Option<Instant>, now: Instant) -> bool {
+    change_at.is_some_and(|at| now.duration_since(at) >= SETTINGS_SAVE_DEBOUNCE)
 }
 
 /// Whether the window has moved enough since the saved position to
@@ -426,11 +446,13 @@ impl ResourcesApp {
                     .map(|s| s.clone())
                     .unwrap_or_default();
                 let mut snapshot = collector.collect(&current);
-                snapshot.plugin_metrics = plugins.poll(
+                let (plugin_metrics, plugin_values) = plugins.poll(
                     &current.plugin_enabled,
                     &current.plugin_inputs,
                     &current.plugin_intervals,
                 );
+                snapshot.plugin_metrics = plugin_metrics;
+                snapshot.plugin_metric_values = plugin_values;
                 for (id, result) in &plugins.results {
                     if let Some(error) = &result.error {
                         snapshot.warnings.push(format!("plugin {id}: {error}"));
@@ -524,6 +546,7 @@ impl ResourcesApp {
             collapsed: false,
             last_window_save: Instant::now(),
             settings_dirty: false,
+            settings_change_at: None,
             applied_window: None,
             replay_index: None,
             shutdown_minutes: 30,
@@ -556,18 +579,18 @@ impl ResourcesApp {
         let _ = &mut settings;
         app
     }
-    fn save_settings(&mut self) {
+    /// Apply the current settings in memory: normalize, hand them to
+    /// the collector thread, and refresh the theme/language the UI
+    /// renders with. No disk write — that is `save_settings` (now)
+    /// or the debounced flush (settings page). The language file is
+    /// only re-read when the language actually changed, or when
+    /// `reload_i18n` asks for it (an explicit save also picks up
+    /// edits to the language file itself).
+    fn apply_settings(&mut self, reload_i18n: bool) {
         self.settings.normalize();
         self.hotkey_pending = Some((self.settings.hotkey_enabled, self.settings.hotkey.clone()));
         if let Ok(mut shared) = self.shared_settings.lock() {
             *shared = self.settings.clone();
-        }
-        match self.settings.save(&self.settings_path) {
-            Ok(()) => {
-                self.settings_dirty = false;
-                self.status = self.i18n.t("settings_saved").into();
-            }
-            Err(e) => self.status = format!("{}: {e}", self.i18n.t("save_failed")),
         }
         self.theme = self
             .themes
@@ -575,12 +598,51 @@ impl ResourcesApp {
             .find(|t| t.name == self.settings.theme)
             .cloned()
             .unwrap_or_else(|| self.theme.clone());
-        let lang_dir = asset_dirs(&self.config_dir)
-            .into_iter()
-            .map(|d| d.join("lang"))
-            .find(|d| d.exists())
-            .unwrap_or_else(|| self.config_dir.join("lang"));
-        self.i18n = I18n::load(&self.settings.language, &lang_dir);
+        if reload_i18n || self.i18n.language != self.settings.language {
+            let lang_dir = asset_dirs(&self.config_dir)
+                .into_iter()
+                .map(|d| d.join("lang"))
+                .find(|d| d.exists())
+                .unwrap_or_else(|| self.config_dir.join("lang"));
+            self.i18n = I18n::load(&self.settings.language, &lang_dir);
+        }
+    }
+    fn save_settings(&mut self) {
+        self.apply_settings(true);
+        match self.settings.save(&self.settings_path) {
+            Ok(()) => {
+                self.settings_dirty = false;
+                self.settings_change_at = None;
+                self.status = self.i18n.t("settings_saved").into();
+            }
+            Err(e) => self.status = format!("{}: {e}", self.i18n.t("save_failed")),
+        }
+    }
+    /// Settings-page change: apply now, write after a quiet period
+    /// (see `SETTINGS_SAVE_DEBOUNCE`). Each further change re-arms
+    /// the timer, so a whole slider drag costs one write.
+    fn queue_settings_save(&mut self) {
+        self.apply_settings(false);
+        self.settings_dirty = true;
+        self.settings_change_at = Some(Instant::now());
+    }
+    fn flush_queued_settings_save(&mut self) {
+        if !settings_save_due(self.settings_change_at, Instant::now()) {
+            return;
+        }
+        match self.settings.save(&self.settings_path) {
+            Ok(()) => {
+                self.settings_dirty = false;
+                self.settings_change_at = None;
+                self.status = self.i18n.t("settings_saved").into();
+            }
+            Err(e) => {
+                self.status = format!("{}: {e}", self.i18n.t("save_failed"));
+                // Retry after another quiet period instead of on
+                // every frame; the periodic save is the backstop.
+                self.settings_change_at = Some(Instant::now());
+            }
+        }
     }
     fn start_web(&mut self) {
         // Fail closed: without an OS-generated token the server does
@@ -647,6 +709,7 @@ impl ResourcesApp {
             self.window_occluded = occluded;
         }
         self.sync_shared_visibility();
+        self.flush_queued_settings_save();
         for snapshot in self.snapshot_queue.drain() {
             self.history.record(&snapshot);
             let events = self.anomaly.evaluate(
@@ -863,6 +926,7 @@ impl ResourcesApp {
             }
             if self.settings_dirty && self.settings.save(&self.settings_path).is_ok() {
                 self.settings_dirty = false;
+                self.settings_change_at = None;
             }
         }
         let visible_panel_metrics = if self.settings.mode == DisplayMode::Panel {
@@ -2706,8 +2770,12 @@ impl ResourcesApp {
         }
         ui.separator();
         self.theme_editor_ui(ui, &mut changed);
-        if changed || ui.button(self.i18n.t("save")).clicked() {
+        if ui.button(self.i18n.t("save")).clicked() {
             self.save_settings();
+        } else if changed {
+            // Sliders/colour pickers fire `changed` every frame of a
+            // drag; apply immediately but debounce the disk write.
+            self.queue_settings_save();
         }
     }
     fn theme_editor_ui(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
@@ -2760,12 +2828,14 @@ impl ResourcesApp {
         // those controls edited a clone that was then thrown away
         // and snapped back without ever applying.
         if theme != self.theme {
+            // Fold the edit into the entry it came from, keyed by
+            // the name before this frame's edit. Keying by the new
+            // name pushed a fresh entry on every keystroke of a
+            // rename — typing "Mine" left "M", "Mi" and "Min"
+            // behind as phantom themes in the dropdown for the rest
+            // of the session.
+            upsert_edited_theme(&mut self.themes, &self.theme.name.clone(), theme.clone());
             self.theme = theme.clone();
-            if let Some(existing) = self.themes.iter_mut().find(|t| t.name == theme.name) {
-                *existing = theme.clone();
-            } else {
-                self.themes.push(theme.clone());
-            }
             self.settings.theme = theme.name.clone();
         }
         if ui.button(self.i18n.t("save_theme")).clicked() {
@@ -2832,6 +2902,27 @@ impl ResourcesApp {
         } else if cancelled || !open {
             self.confirm = None;
         }
+    }
+}
+
+/// Fold a theme-editor edit back into the theme list.
+///
+/// The entry being edited is identified by its name *before* the
+/// edit (`previous_name`), not by the edited name: the editor
+/// applies every frame's change immediately, so during a rename
+/// each keystroke arrives here with a new name, and keying by that
+/// name pushed one phantom theme per keystroke ("M", "Mi", "Min",
+/// …) into the dropdown. Renaming onto a name another entry
+/// already carries replaces that entry instead of leaving two
+/// themes with the same name.
+fn upsert_edited_theme(themes: &mut Vec<Theme>, previous_name: &str, theme: Theme) {
+    if theme.name != previous_name {
+        themes.retain(|t| t.name != theme.name);
+    }
+    if let Some(existing) = themes.iter_mut().find(|t| t.name == previous_name) {
+        *existing = theme;
+    } else {
+        themes.push(theme);
     }
 }
 
@@ -3215,10 +3306,11 @@ fn create_tray(i18n: &I18n) -> Option<tray_icon::TrayIcon> {
 #[cfg(test)]
 mod app_tests {
     use super::{
-        DisplayMode, Duration, Instant, MAX_CHART_POINTS, SNAPSHOT_QUEUE_CAPACITY, Settings,
-        Snapshot, SnapshotQueue, Theme, Vec2, WEB_HISTORY_SYNC_INTERVAL, clamped_window_position,
-        downsample_series, egui, history_sync_due, threshold_color, window_position_changed,
-        window_target,
+        DisplayMode, Duration, Instant, MAX_CHART_POINTS, SETTINGS_SAVE_DEBOUNCE,
+        SNAPSHOT_QUEUE_CAPACITY, Settings, Snapshot, SnapshotQueue, Theme, Vec2,
+        WEB_HISTORY_SYNC_INTERVAL, clamped_window_position, downsample_series, egui,
+        history_sync_due, settings_save_due, threshold_color, upsert_edited_theme,
+        window_position_changed, window_target,
     };
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> egui::Rect {
@@ -3456,6 +3548,59 @@ mod app_tests {
         let series = downsample_series(&long, |p| p.cpu_percent as f64);
         assert!(series.iter().all(|v| v.is_finite()));
         assert!(series.contains(&100.0));
+    }
+
+    #[test]
+    fn settings_save_waits_for_a_quiet_period() {
+        let t0 = Instant::now();
+        // Nothing pending: never due.
+        assert!(!settings_save_due(None, t0));
+        // Mid-drag: each frame's change re-arms the timer, so the
+        // write must not fire while changes keep arriving inside
+        // the debounce window — previously every frame of a slider
+        // drag serialized, wrote and fsynced settings.json.
+        assert!(!settings_save_due(Some(t0), t0));
+        assert!(!settings_save_due(
+            Some(t0),
+            t0 + SETTINGS_SAVE_DEBOUNCE - Duration::from_millis(1)
+        ));
+        // Quiet for the full debounce: one write for the whole drag.
+        assert!(settings_save_due(Some(t0), t0 + SETTINGS_SAVE_DEBOUNCE));
+        assert!(settings_save_due(
+            Some(t0),
+            t0 + SETTINGS_SAVE_DEBOUNCE + Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn theme_rename_does_not_leave_phantom_entries() {
+        let named = |name: &str| Theme {
+            name: name.into(),
+            ..Theme::minimal_light()
+        };
+        let mut themes = vec![named("Minimal Light"), named("Minimal Dark")];
+        // The editor applies each keystroke immediately; folding by
+        // the pre-edit name keeps one entry through the whole
+        // rename instead of one phantom per intermediate name.
+        let mut previous = "Minimal Light".to_string();
+        for intermediate in ["M", "Mi", "Min", "Mine"] {
+            upsert_edited_theme(&mut themes, &previous, named(intermediate));
+            previous = intermediate.into();
+            assert_eq!(themes.len(), 2, "after typing {intermediate}");
+        }
+        let names: Vec<&str> = themes.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Mine", "Minimal Dark"]);
+        // A same-name edit (colour/slider) replaces in place.
+        let mut edited = named("Mine");
+        edited.accent = "#FF0000".into();
+        upsert_edited_theme(&mut themes, "Mine", edited);
+        assert_eq!(themes.len(), 2);
+        assert_eq!(themes[0].accent, "#FF0000");
+        // Renaming onto an existing name replaces that entry rather
+        // than leaving two themes answering to it.
+        upsert_edited_theme(&mut themes, "Mine", named("Minimal Dark"));
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].name, "Minimal Dark");
     }
 
     #[test]

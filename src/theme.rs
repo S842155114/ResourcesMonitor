@@ -124,7 +124,7 @@ impl Theme {
                 .collect();
             paths.sort();
             for path in paths {
-                if let Ok(text) = std::fs::read_to_string(&path)
+                if let Ok(text) = crate::util::read_text_file_bounded(&path, 1024 * 1024)
                     && let Some(theme) = Self::from_json(&text)
                 {
                     let theme = if minimalize {
@@ -163,47 +163,102 @@ impl Theme {
         self
     }
     pub fn from_json(text: &str) -> Option<Self> {
-        if let Ok(theme) = serde_json::from_str::<Self>(text) {
-            // Flat schema used by the in-app editor.
-            if theme.background.starts_with('#') {
-                return Some(theme);
-            }
+        // Parse field by field, never as one document. The flat
+        // schema used to be tried first as a whole-struct
+        // deserialize with `#[serde(default)]`, which broke both
+        // schemas: a nested bundled theme has no flat fields, so
+        // every field defaulted (background included, which starts
+        // with '#', passing the flat check) and the nested branch
+        // below was unreachable — all four bundled themes loaded
+        // as the minimal-light palette under their own names,
+        // losing their dark character and accent. And one
+        // malformed field in a user-saved flat theme (a layout
+        // number hand-edited into a string) failed the whole
+        // parse and silently reset the saved theme to defaults.
+        let value: serde_json::Value = crate::util::parse_json_value(text)?;
+        let object = value.as_object()?;
+        // A theme without a usable name cannot be selected or
+        // saved back; it used to load as "Minimal Light" and
+        // overwrite that builtin in the list.
+        let name = object.get("name")?.as_str()?.trim();
+        if name.is_empty() {
+            return None;
         }
-        // Nested schema used by bundled asset themes.
-        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        let nested = ["colors", "layout", "typography"]
+            .iter()
+            .any(|key| object.get(*key).is_some_and(|v| v.is_object()));
         let get = |path: &[&str]| {
-            let mut cur = &v;
+            let mut cur = &value;
             for key in path {
                 cur = cur.get(*key)?;
             }
-            cur.as_str().map(|s| s.to_string())
+            cur.as_str()
+                .map(str::trim)
+                .filter(|s| valid_color(s))
+                .map(str::to_string)
         };
         let num = |path: &[&str], fallback: f32| {
-            let mut cur = &v;
+            let mut cur = &value;
             for key in path {
                 match cur.get(*key) {
                     Some(next) => cur = next,
                     None => return fallback,
                 }
             }
-            cur.as_f64().map(|n| n as f32).unwrap_or(fallback)
+            // Accept a numeric string ("12") from a hand edit as
+            // the number it plainly is; anything else degrades
+            // to the fallback for this field alone.
+            cur.as_f64()
+                .or_else(|| cur.as_str().and_then(|s| s.trim().parse().ok()))
+                .map(|n| n as f32)
+                .filter(|n| n.is_finite())
+                .unwrap_or(fallback)
         };
-        let mut theme = Self::minimal_light();
-        theme.name = get(&["name"])?;
-        theme.background = get(&["colors", "background"]).unwrap_or(theme.background);
-        theme.panel = get(&["colors", "surface"]).unwrap_or(theme.panel);
-        theme.text = get(&["colors", "textPrimary"]).unwrap_or(theme.text);
-        theme.muted = get(&["colors", "textMuted"]).unwrap_or(theme.muted);
-        theme.accent = get(&["colors", "accent"]).unwrap_or(theme.accent);
-        theme.safe = get(&["colors", "success"]).unwrap_or(theme.safe);
-        theme.warn = get(&["colors", "warning"]).unwrap_or(theme.warn);
-        theme.crit = get(&["colors", "danger"]).unwrap_or(theme.crit);
-        theme.bar_background = get(&["colors", "border"]).unwrap_or(theme.bar_background);
-        theme.corner_radius = num(&["layout", "cornerRadiusPx"], theme.corner_radius);
-        theme.spacing = num(&["layout", "gapPx"], theme.spacing);
-        theme.font_size = num(&["typography", "baseSizePx"], theme.font_size);
-        theme.title_size = num(&["typography", "titleSizePx"], theme.title_size);
-        Some(theme)
+        // Fields the file omits or malforms take defaults from
+        // the palette matching its background, so a partial
+        // dark theme does not inherit dark-on-dark text.
+        let background = if nested {
+            get(&["colors", "background"])
+        } else {
+            get(&["background"])
+        };
+        let mut theme = match background.as_deref() {
+            Some(bg) if is_dark(bg) => Self::minimal_dark(),
+            _ => Self::minimal_light(),
+        };
+        theme.name = name.to_string();
+        if let Some(background) = background {
+            theme.background = background;
+        }
+        if nested {
+            theme.panel = get(&["colors", "surface"]).unwrap_or(theme.panel);
+            theme.text = get(&["colors", "textPrimary"]).unwrap_or(theme.text);
+            theme.muted = get(&["colors", "textMuted"]).unwrap_or(theme.muted);
+            theme.accent = get(&["colors", "accent"]).unwrap_or(theme.accent);
+            theme.safe = get(&["colors", "success"]).unwrap_or(theme.safe);
+            theme.warn = get(&["colors", "warning"]).unwrap_or(theme.warn);
+            theme.crit = get(&["colors", "danger"]).unwrap_or(theme.crit);
+            theme.bar_background = get(&["colors", "border"]).unwrap_or(theme.bar_background);
+            theme.corner_radius = num(&["layout", "cornerRadiusPx"], theme.corner_radius);
+            theme.spacing = num(&["layout", "gapPx"], theme.spacing);
+            theme.font_size = num(&["typography", "baseSizePx"], theme.font_size);
+            theme.title_size = num(&["typography", "titleSizePx"], theme.title_size);
+        } else {
+            theme.panel = get(&["panel"]).unwrap_or(theme.panel);
+            theme.text = get(&["text"]).unwrap_or(theme.text);
+            theme.muted = get(&["muted"]).unwrap_or(theme.muted);
+            theme.accent = get(&["accent"]).unwrap_or(theme.accent);
+            theme.safe = get(&["safe"]).unwrap_or(theme.safe);
+            theme.warn = get(&["warn"]).unwrap_or(theme.warn);
+            theme.crit = get(&["crit"]).unwrap_or(theme.crit);
+            theme.bar_background = get(&["bar_background"]).unwrap_or(theme.bar_background);
+            theme.corner_radius = num(&["corner_radius"], theme.corner_radius);
+            theme.row_height = num(&["row_height"], theme.row_height);
+            theme.spacing = num(&["spacing"], theme.spacing);
+            theme.font_size = num(&["font_size"], theme.font_size);
+            theme.title_size = num(&["title_size"], theme.title_size);
+        }
+        Some(theme.sanitized())
     }
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -241,6 +296,16 @@ impl Theme {
     pub fn bar_bg(&self) -> Color32 {
         parse_color(&self.bar_background)
     }
+}
+/// Whether `value` is a colour [`parse_color`] can read
+/// (`#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`, '#' optional).
+fn valid_color(value: &str) -> bool {
+    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn is_dark(background: &str) -> bool {
+    let bg = parse_color(background);
+    (0.2126 * bg.r() as f32 + 0.7152 * bg.g() as f32 + 0.0722 * bg.b() as f32) / 255.0 < 0.5
 }
 /// Parse a `#RRGGBB` / `#RRGGBBAA` colour (CSS `#RGB` / `#RGBA`
 /// shorthand also accepted). Anything else falls back to white.
@@ -342,5 +407,48 @@ mod tests {
         assert_eq!(bundled.muted, Theme::minimal_dark().muted);
         assert_eq!(bundled.corner_radius, Theme::minimal_dark().corner_radius);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_bundled_themes_and_malformed_flat_fields_load() {
+        // The nested bundled schema used to be unreachable: the
+        // flat whole-struct parse defaulted every field and
+        // passed its own check, so a dark bundled theme loaded
+        // as minimal-light with the default accent.
+        let nested = Theme::from_json(
+            r##"{"name":"Aurora Night","colors":{"background":"#161616","surface":"#1F1F1F","textPrimary":"#EDEDED","accent":"#2DD4A7"},"layout":{"cornerRadiusPx":6,"gapPx":8},"typography":{"baseSizePx":13,"titleSizePx":15}}"##,
+        )
+        .unwrap();
+        assert_eq!(nested.background, "#161616");
+        assert_eq!(nested.accent, "#2DD4A7");
+        assert_eq!(
+            nested.minimalized().background,
+            Theme::minimal_dark().background
+        );
+        assert_eq!(nested.minimalized().accent, "#2DD4A7");
+        // One malformed field in a user-saved flat theme degrades
+        // alone instead of resetting the whole saved theme; a
+        // numeric string still reads as its number, an invalid
+        // colour takes the matching palette default, and fields
+        // a partial dark theme omits default dark, not
+        // dark-on-dark.
+        let flat = Theme::from_json(
+            r##"{"name":"Mine","background":"#101418","accent":"#4CC2FF","text":"red","corner_radius":"12","font_size":"big","row_height":1e999}"##,
+        )
+        .unwrap();
+        assert_eq!(flat.background, "#101418");
+        assert_eq!(flat.accent, "#4CC2FF");
+        assert_eq!(flat.text, Theme::minimal_dark().text);
+        assert_eq!(flat.muted, Theme::minimal_dark().muted);
+        assert_eq!(flat.corner_radius, 12.0);
+        assert_eq!(flat.font_size, Theme::minimal_dark().font_size);
+        // An overflow number degrades its field alone instead of
+        // failing the Value parse and dropping the whole theme.
+        assert_eq!(flat.row_height, Theme::minimal_dark().row_height);
+        // No usable name: not a selectable theme, and it must not
+        // load as (and overwrite) the "Minimal Light" builtin.
+        assert!(Theme::from_json(r##"{"background":"#101418"}"##).is_none());
+        assert!(Theme::from_json(r##"{"name":"  ","background":"#101418"}"##).is_none());
+        assert!(Theme::from_json("[1,2]").is_none());
     }
 }
