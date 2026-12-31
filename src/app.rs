@@ -8,7 +8,7 @@ use crate::model::{ProcessPriority, Snapshot};
 use crate::platform;
 use crate::plugins::{PluginEngine, is_secret_input};
 use crate::speedtest::{self, SpeedResult};
-use crate::theme::{Theme, color_to_hex, parse_color};
+use crate::theme::{Theme, color_to_hex, parse_color, valid_color};
 use crate::util::{format_bytes, format_duration, format_rate, opt_f32};
 use crate::web::{Shared, SharedState, WebServer};
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2, ViewportCommand, WindowLevel};
@@ -97,6 +97,9 @@ pub struct ResourcesApp {
     status: String,
     process_search: String,
     process_sort: String,
+    /// Draft row of the process-alias editor in Settings.
+    alias_draft_name: String,
+    alias_draft_value: String,
     /// (pid, start_time, current class) for the process whose context menu
     /// is open; queried once per menu opening, cleared after a change so
     /// the next opening re-reads the OS value.
@@ -122,7 +125,20 @@ pub struct ResourcesApp {
     web_history_sync: Option<(Instant, usize)>,
     speed_rx: Option<mpsc::Receiver<SpeedResult>>,
     speed_result: Option<SpeedResult>,
+    /// Receiver for the update check in flight, if any. One at a
+    /// time: the startup auto-check and a manual click (or repeated
+    /// clicks) used to spawn parallel GitHub requests, each new one
+    /// replacing the receiver so the earlier result was discarded,
+    /// with no feedback until one of them landed.
     update_rx: Option<mpsc::Receiver<String>>,
+    /// Receiver for the one long-running toolbox action in flight
+    /// (clean temp, trim working sets, restart Explorer), if any.
+    /// These used to run synchronously on the UI thread: walking a
+    /// large Temp tree or opening every process froze the panel
+    /// (and the tray/hotkey handling with it) for as long as the
+    /// action took. Now they run on a worker thread, one at a
+    /// time, and report through the status line when done.
+    toolbox_rx: Option<mpsc::Receiver<String>>,
     smoothed: HashMap<String, f64>,
     collapsed: bool,
     last_window_save: Instant,
@@ -165,6 +181,9 @@ pub struct ResourcesApp {
     hotkey_pending: Option<(bool, String)>,
     hotkey_applied: Option<(bool, String)>,
     hotkey_rx: Option<mpsc::Receiver<HotkeyEvent>>,
+    /// Signals from a later launch asking this instance to show
+    /// its window (see `platform::signal_existing_instance`).
+    show_window_rx: Option<mpsc::Receiver<()>>,
     #[cfg(windows)]
     hotkey_handle: Option<hotkey::HotkeyHandle>,
 }
@@ -218,6 +237,7 @@ fn window_position_changed(saved: Option<[f32; 2]>, current: [f32; 2]) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum CollectorCommand {
     Kill(u32, u64),
     KillTree(u32, u64),
@@ -361,11 +381,17 @@ impl ResourcesApp {
         if themes.is_empty() {
             themes = Theme::builtins();
         }
-        let theme = themes
-            .iter()
-            .find(|t| t.name == settings.theme)
-            .cloned()
-            .unwrap_or_else(|| themes[0].clone());
+        let theme = match Theme::find(&themes, &settings.theme) {
+            Some(found) => {
+                // Canonicalize a hand-edited spelling ("minimal
+                // dark") so the exact-match dropdown and the
+                // OS-following "Minimal System" check agree with
+                // the applied theme.
+                settings.theme = found.name.clone();
+                found.clone()
+            }
+            None => themes[0].clone(),
+        };
         let lang_dir = asset_dirs
             .iter()
             .map(|d| d.join("lang"))
@@ -446,13 +472,14 @@ impl ResourcesApp {
                     .map(|s| s.clone())
                     .unwrap_or_default();
                 let mut snapshot = collector.collect(&current);
-                let (plugin_metrics, plugin_values) = plugins.poll(
+                let (plugin_metrics, plugin_values, plugin_labels) = plugins.poll(
                     &current.plugin_enabled,
                     &current.plugin_inputs,
                     &current.plugin_intervals,
                 );
                 snapshot.plugin_metrics = plugin_metrics;
                 snapshot.plugin_metric_values = plugin_values;
+                snapshot.plugin_metric_labels = plugin_labels;
                 for (id, result) in &plugins.results {
                     if let Some(error) = &result.error {
                         snapshot.warnings.push(format!("plugin {id}: {error}"));
@@ -531,6 +558,8 @@ impl ResourcesApp {
             status: initial_status,
             process_search: String::new(),
             process_sort: "cpu".into(),
+            alias_draft_name: String::new(),
+            alias_draft_value: String::new(),
             priority_cache: None,
             affinity_cache: None,
             sensor_search: String::new(),
@@ -542,6 +571,7 @@ impl ResourcesApp {
             speed_rx: None,
             speed_result: None,
             update_rx: None,
+            toolbox_rx: None,
             smoothed: HashMap::new(),
             collapsed: false,
             last_window_save: Instant::now(),
@@ -561,6 +591,7 @@ impl ResourcesApp {
             hotkey_pending: Some((settings.hotkey_enabled, settings.hotkey.clone())),
             hotkey_applied: None,
             hotkey_rx: None,
+            show_window_rx: platform::spawn_show_window_listener(),
             #[cfg(windows)]
             hotkey_handle: None,
         };
@@ -570,10 +601,26 @@ impl ResourcesApp {
         if settings.auto_check_update {
             app.check_update();
         }
+        // The Run value embeds the exe path from when the checkbox
+        // was ticked; refresh it so a moved/updated exe does not
+        // leave auto-start pointing at a stale path while the
+        // checkbox stays ticked. A refused write is reported
+        // instead of leaving the claim standing.
+        if let Some(Err(e)) = platform::refresh_auto_start(settings.auto_start) {
+            app.status = format!("auto-start could not be refreshed: {e}");
+        }
         #[cfg(windows)]
         {
             if !settings.hide_tray_icon {
                 app.tray = create_tray(&app.i18n);
+                if app.tray.is_none() {
+                    // Creation failure used to be silent: the user
+                    // hid the window expecting a tray icon to bring
+                    // it back and had none, with no hint why.
+                    app.status =
+                        "tray icon could not be created; hiding the window may leave                          only the hotkey to bring it back"
+                            .into();
+                }
             }
         }
         let _ = &mut settings;
@@ -592,12 +639,10 @@ impl ResourcesApp {
         if let Ok(mut shared) = self.shared_settings.lock() {
             *shared = self.settings.clone();
         }
-        self.theme = self
-            .themes
-            .iter()
-            .find(|t| t.name == self.settings.theme)
-            .cloned()
-            .unwrap_or_else(|| self.theme.clone());
+        if let Some(found) = Theme::find(&self.themes, &self.settings.theme) {
+            self.settings.theme = found.name.clone();
+            self.theme = found.clone();
+        }
         if reload_i18n || self.i18n.language != self.settings.language {
             let lang_dir = asset_dirs(&self.config_dir)
                 .into_iter()
@@ -644,14 +689,17 @@ impl ResourcesApp {
             }
         }
     }
-    fn start_web(&mut self) {
+    /// Start the web server, returning whether it is running now.
+    /// Callers that flip `web_enabled` use the result to keep the
+    /// checkbox honest when the bind fails.
+    fn start_web(&mut self) -> bool {
         // Fail closed: without an OS-generated token the server does
         // not start at all, rather than serving with a guessable one.
         let token = match self.settings.ensure_web_token() {
             Ok(token) => token,
             Err(e) => {
                 self.status = format!("web server not started: {e}");
-                return;
+                return false;
             }
         };
         match WebServer::start(
@@ -661,14 +709,94 @@ impl ResourcesApp {
             self.shared_web.clone(),
         ) {
             Ok(server) => {
-                self.status = format!("web monitor: {}", server.address);
+                // A wildcard bind's address names loopback (the
+                // wildcard itself is not openable); say what the
+                // listener actually holds so the status does not
+                // read as loopback-only on a LAN-exposed server.
+                self.status = if server.is_wildcard_bind() {
+                    format!(
+                        "web monitor: {} (bound to {}: reachable from your LAN with the token)",
+                        server.address,
+                        server.bind()
+                    )
+                } else {
+                    format!("web monitor: {}", server.address)
+                };
                 self.web = Some(server);
                 // Serve the current snapshot/history immediately
                 // instead of null/empty until the next sample:
                 // poll only syncs while the server is running.
                 self.sync_shared_web(true);
+                true
             }
-            Err(e) => self.status = format!("web server failed: {e}"),
+            Err(e) => {
+                self.status = format!("web server failed: {e}");
+                false
+            }
+        }
+    }
+    /// Bring the tray icon in line with `settings.hide_tray_icon`.
+    /// The setting used to exist only in settings.json, read once
+    /// at startup, so there was no way to hide or restore the icon
+    /// from the UI at all. A failed creation reverts the checkbox
+    /// so it never claims an icon that is not there.
+    #[cfg(windows)]
+    fn sync_tray(&mut self) {
+        match tray_sync_action(self.settings.hide_tray_icon, self.tray.is_some()) {
+            TraySyncAction::Create => {
+                self.tray = create_tray(&self.i18n);
+                if self.tray.is_none() {
+                    self.settings.hide_tray_icon = true;
+                    self.status = "tray icon could not be created".into();
+                }
+            }
+            TraySyncAction::Remove => self.tray = None,
+            TraySyncAction::None => {}
+        }
+    }
+    /// Bring the running server in line with `settings.web_enabled`
+    /// and the configured bind/port, the single source of truth the
+    /// checkbox, the Start/Stop buttons and the bind/port fields
+    /// all write. The checkbox used to only persist the flag
+    /// (checking it started nothing until the next launch, and
+    /// unchecking it left a running server serving — possibly on a
+    /// LAN bind — while the UI claimed it was disabled), Stop left
+    /// the flag set so the server came back on the next launch
+    /// after the user had explicitly stopped it, and editing the
+    /// bind/port of a running server only persisted the new values:
+    /// narrowing a LAN bind back to loopback left the server
+    /// reachable from the LAN until the next launch, with nothing
+    /// in the UI saying so. A failed (re)start reverts the flag so
+    /// the checkbox never claims a server that is not running.
+    fn sync_web_server(&mut self) {
+        let endpoint_current = self
+            .web
+            .as_ref()
+            .is_some_and(|web| web.serves(&self.settings.web_bind, self.settings.web_port));
+        match web_sync_action(
+            self.settings.web_enabled,
+            self.web.is_some(),
+            endpoint_current,
+        ) {
+            WebSyncAction::Start => {
+                if !self.start_web() {
+                    self.settings.web_enabled = false;
+                }
+            }
+            WebSyncAction::Restart => {
+                // Drop first: the new endpoint may overlap the old
+                // listener (0.0.0.0 -> 127.0.0.1 on the same port),
+                // so starting before stopping would fail to bind.
+                self.web = None;
+                if !self.start_web() {
+                    self.settings.web_enabled = false;
+                }
+            }
+            WebSyncAction::Stop => {
+                self.web = None;
+                self.status = self.i18n.t("web_stopped").into();
+            }
+            WebSyncAction::None => {}
         }
     }
     fn sync_shared_web(&mut self, force_history: bool) {
@@ -687,15 +815,31 @@ impl ResourcesApp {
             }
         }
     }
-    fn check_update(&mut self) {
-        let (tx, rx) = mpsc::channel();
-        self.update_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(
-                platform::check_update(env!("CARGO_PKG_VERSION"))
-                    .unwrap_or_else(|e| format!("update check failed: {e}")),
-            );
-        });
+    /// Start an update check unless one is already running.
+    /// Returns whether a check was started, so the manual button
+    /// only claims to be checking when it actually is (the startup
+    /// auto-check may already be in flight).
+    fn check_update(&mut self) -> bool {
+        start_status_job(&mut self.update_rx, || {
+            platform::check_update(env!("CARGO_PKG_VERSION"))
+                .unwrap_or_else(|e| format!("update check failed: {e}"))
+        })
+    }
+    /// Run one long-running toolbox action on a worker thread and
+    /// return the status to show while it runs. One at a time:
+    /// cleaning Temp while trimming working sets (or restarting
+    /// Explorer twice) helps nothing, and a second job would
+    /// replace the receiver and discard the first job's result.
+    fn start_toolbox_job(
+        &mut self,
+        running: &str,
+        job: impl FnOnce() -> String + Send + 'static,
+    ) -> String {
+        if start_status_job(&mut self.toolbox_rx, job) {
+            running.into()
+        } else {
+            "a toolbox action is already running".into()
+        }
     }
     fn poll(&mut self, ctx: &egui::Context) {
         // Track minimize/occlusion for collection throttling. On Windows
@@ -745,18 +889,44 @@ impl ResourcesApp {
         while let Ok(message) = self.message_rx.try_recv() {
             self.status = message;
         }
-        if let Some(rx) = &self.speed_rx
-            && let Ok(result) = rx.try_recv()
-        {
-            self.status = result.message.clone();
-            self.speed_result = Some(result);
-            self.speed_rx = None;
+        if let Some(rx) = &self.speed_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.status = result.message.clone();
+                    self.speed_result = Some(result);
+                    self.speed_rx = None;
+                }
+                // The worker died without sending (panic): clear the
+                // receiver instead of leaving the run button disabled
+                // for the rest of the session.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status = "speed test failed unexpectedly".into();
+                    self.speed_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
-        if let Some(rx) = &self.update_rx
-            && let Ok(message) = rx.try_recv()
+        if let Some(message) =
+            poll_status_job(&mut self.update_rx, "update check failed unexpectedly")
         {
             self.status = message;
-            self.update_rx = None;
+        }
+        if let Some(message) =
+            poll_status_job(&mut self.toolbox_rx, "toolbox action failed unexpectedly")
+        {
+            self.status = message;
+        }
+        // A second launch (shortcut double-click while hidden in
+        // the tray) asks this instance to come forward; drain all
+        // pending signals so repeated launches show once.
+        if let Some(rx) = &self.show_window_rx {
+            let mut requested = false;
+            while rx.try_recv().is_ok() {
+                requested = true;
+            }
+            if requested {
+                self.set_visible(ctx, true);
+            }
         }
         #[cfg(windows)]
         self.poll_tray(ctx);
@@ -1110,7 +1280,7 @@ impl eframe::App for ResourcesApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.history.save();
         let _ = self.settings.save(&self.settings_path);
-        platform::set_prevent_sleep(false);
+        let _ = platform::set_prevent_sleep(false);
     }
 }
 
@@ -1127,7 +1297,10 @@ impl ResourcesApp {
             theme.name = "Minimal System".into();
             self.theme = theme;
         }
-        if self.settings.accent_color.starts_with('#') {
+        // Validity, not a leading '#': a bare hex override is a
+        // real colour, and an invalid one must keep the theme
+        // accent instead of parsing to white.
+        if valid_color(&self.settings.accent_color) {
             self.theme.accent = self.settings.accent_color.clone();
         }
     }
@@ -1488,7 +1661,16 @@ impl ResourcesApp {
         );
         for (key, value) in &self.snapshot.plugin_metrics {
             ui.horizontal(|ui| {
-                ui.label(key);
+                // The declared output label, not the raw
+                // `plugin.<id>.<key>` identity (kept on hover: it is
+                // what alert rules and metric tiles reference).
+                let label = self
+                    .snapshot
+                    .plugin_metric_labels
+                    .get(key)
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or(key);
+                ui.label(label).on_hover_text(key);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(value);
                 });
@@ -1819,13 +2001,30 @@ impl ResourcesApp {
                         search.is_empty()
                             || p.name.to_lowercase().contains(&search)
                             || p.pid.to_string().contains(&search)
+                            || self
+                                .settings
+                                .process_alias(&p.name)
+                                .is_some_and(|alias| alias.to_lowercase().contains(&search))
                     })
                     .take(120)
                 {
                     ui.label(process.pid.to_string());
+                    // A user alias replaces the raw name in the
+                    // list; the hover keeps the real name (and
+                    // path) so an aliased row is still
+                    // identifiable before ending it. The confirm
+                    // dialog likewise uses the real name.
+                    let alias = self.settings.process_alias(&process.name);
+                    let display_name = alias.unwrap_or(&process.name);
+                    let hover = match (alias, &process.exe) {
+                        (Some(_), Some(exe)) => format!("{}\n{exe}", process.name),
+                        (Some(_), None) => process.name.clone(),
+                        (None, Some(exe)) => exe.clone(),
+                        (None, None) => String::new(),
+                    };
                     let name_response = ui
-                        .add(egui::Label::new(&process.name).sense(egui::Sense::click()))
-                        .on_hover_text(process.exe.clone().unwrap_or_default());
+                        .add(egui::Label::new(display_name).sense(egui::Sense::click()))
+                        .on_hover_text(hover);
                     let (pid, start_time, name, exe, command_line) = (
                         process.pid,
                         process.start_time,
@@ -1913,16 +2112,19 @@ impl ResourcesApp {
                                         )
                                         .clicked()
                                     {
-                                        let _ =
-                                            self.command_tx.send(CollectorCommand::SetPriority(
+                                        self.status = queue_collector_command(
+                                            &self.command_tx,
+                                            CollectorCommand::SetPriority(
                                                 pid, start_time, priority,
-                                            ));
+                                            ),
+                                            format!(
+                                                "{}: {} (PID {pid})",
+                                                self.i18n.t("set_priority"),
+                                                self.i18n.t(priority.i18n_key())
+                                            ),
+                                        )
+                                        .unwrap_or_else(|e| e);
                                         self.priority_cache = None;
-                                        self.status = format!(
-                                            "{}: {} (PID {pid})",
-                                            self.i18n.t("set_priority"),
-                                            self.i18n.t(priority.i18n_key())
-                                        );
                                         ui.close();
                                     }
                                 }
@@ -1956,17 +2158,17 @@ impl ResourcesApp {
                                     )
                                     .clicked()
                                 {
-                                    let _ = self.command_tx.send(CollectorCommand::SetAffinity(
-                                        pid,
-                                        start_time,
-                                        system_mask,
-                                    ));
+                                    self.status = queue_collector_command(
+                                        &self.command_tx,
+                                        CollectorCommand::SetAffinity(pid, start_time, system_mask),
+                                        format!(
+                                            "{}: {} (PID {pid})",
+                                            self.i18n.t("set_affinity"),
+                                            self.i18n.t("affinity_all_cores")
+                                        ),
+                                    )
+                                    .unwrap_or_else(|e| e);
                                     self.affinity_cache = None;
-                                    self.status = format!(
-                                        "{}: {} (PID {pid})",
-                                        self.i18n.t("set_affinity"),
-                                        self.i18n.t("affinity_all_cores")
-                                    );
                                     ui.close();
                                 }
                                 ui.separator();
@@ -1995,25 +2197,36 @@ impl ResourcesApp {
                                                     cpu,
                                                 )
                                             {
-                                                let _ = self.command_tx.send(
+                                                match queue_collector_command(
+                                                    &self.command_tx,
                                                     CollectorCommand::SetAffinity(
                                                         pid, start_time, next,
                                                     ),
-                                                );
-                                                // Optimistic: keep the menu
-                                                // open for further toggles;
-                                                // a failure still arrives
-                                                // via the status message.
-                                                self.affinity_cache = Some((
-                                                    pid,
-                                                    start_time,
-                                                    Some((next, system_mask)),
-                                                ));
-                                                self.status = format!(
-                                                    "{}: CPU {} (PID {pid})",
-                                                    self.i18n.t("set_affinity"),
-                                                    platform::format_affinity_cpus(next)
-                                                );
+                                                    format!(
+                                                        "{}: CPU {} (PID {pid})",
+                                                        self.i18n.t("set_affinity"),
+                                                        platform::format_affinity_cpus(next)
+                                                    ),
+                                                ) {
+                                                    Ok(status) => {
+                                                        // Optimistic: keep the
+                                                        // menu open for further
+                                                        // toggles; a failure
+                                                        // still arrives via
+                                                        // the status message.
+                                                        self.affinity_cache = Some((
+                                                            pid,
+                                                            start_time,
+                                                            Some((next, system_mask)),
+                                                        ));
+                                                        self.status = status;
+                                                    }
+                                                    // Not queued: keep the
+                                                    // mask the OS actually
+                                                    // has instead of showing
+                                                    // a change never made.
+                                                    Err(status) => self.status = status,
+                                                }
                                             }
                                         }
                                     });
@@ -2363,7 +2576,17 @@ impl ResourcesApp {
     }
     fn tools_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading(self.i18n.t("speedtest"));
-        if ui.button(self.i18n.t("run_speedtest")).clicked() {
+        // One run at a time: a second click used to spawn a parallel
+        // test (another ~35 MB of traffic) whose transfers distorted
+        // the first run's numbers, while replacing the receiver so
+        // the first result was discarded.
+        if ui
+            .add_enabled(
+                self.speed_rx.is_none(),
+                egui::Button::new(self.i18n.t("run_speedtest")),
+            )
+            .clicked()
+        {
             let (tx, rx) = mpsc::channel();
             self.speed_rx = Some(rx);
             std::thread::spawn(move || {
@@ -2392,20 +2615,42 @@ impl ResourcesApp {
                     .map(|_| "opened Task Manager".into())
                     .unwrap_or_else(|e| e);
             }
-            if ui.button(self.i18n.t("restart_explorer")).clicked() {
+            // Long-running actions run on a worker thread (see
+            // `start_toolbox_job`); while one is in flight the
+            // others stay disabled instead of queueing a second
+            // job whose result would replace the first.
+            let toolbox_idle = self.toolbox_rx.is_none();
+            if ui
+                .add_enabled(
+                    toolbox_idle,
+                    egui::Button::new(self.i18n.t("restart_explorer")),
+                )
+                .clicked()
+            {
                 self.confirm = Some(ConfirmAction::RestartExplorer);
             }
-            if ui.button(self.i18n.t("clean_temp")).clicked() {
+            if ui
+                .add_enabled(toolbox_idle, egui::Button::new(self.i18n.t("clean_temp")))
+                .clicked()
+            {
                 self.confirm = Some(ConfirmAction::CleanTemp);
             }
-            if ui.button(self.i18n.t("memory_clean")).clicked() {
+            if ui
+                .add_enabled(toolbox_idle, egui::Button::new(self.i18n.t("memory_clean")))
+                .clicked()
+            {
                 self.confirm = Some(ConfirmAction::CleanMemory);
             }
             if ui
                 .checkbox(&mut self.prevent_sleep, self.i18n.t("prevent_sleep"))
                 .changed()
             {
-                platform::set_prevent_sleep(self.prevent_sleep);
+                let (keep, status) = prevent_sleep_toggle(
+                    self.prevent_sleep,
+                    platform::set_prevent_sleep(self.prevent_sleep),
+                );
+                self.prevent_sleep = keep;
+                self.status = status;
             }
             if ui.button(self.i18n.t("display_off")).clicked() {
                 self.status = platform::turn_off_display()
@@ -2429,11 +2674,26 @@ impl ResourcesApp {
             }
         });
         ui.horizontal(|ui| {
-            if ui.button(self.i18n.t("update_check")).clicked() {
-                self.check_update();
+            // Disabled while a check is in flight (including the
+            // startup auto-check): a second click used to spawn a
+            // parallel request and discard the first one's result.
+            if ui
+                .add_enabled(
+                    self.update_rx.is_none(),
+                    egui::Button::new(self.i18n.t("update_check")),
+                )
+                .clicked()
+                && self.check_update()
+            {
+                self.status = "checking for updates…".into();
             }
-            if ui.button(self.i18n.t("open_github")).clicked() {
-                let _ = open::that("https://github.com/S842155114/ResourcesMonitor");
+            if ui.button(self.i18n.t("open_github")).clicked()
+                && let Some(status) = open_url_status(
+                    "https://github.com/S842155114/ResourcesMonitor",
+                    open::that("https://github.com/S842155114/ResourcesMonitor"),
+                )
+            {
+                self.status = status;
             }
             if ui.button(self.i18n.t("hide_tray")).clicked() {
                 self.set_visible(ctx, false);
@@ -2477,7 +2737,7 @@ impl ResourcesApp {
                     }
                 });
             ui.label(self.i18n.t("color_accent"));
-            let mut accent = if self.settings.accent_color.starts_with('#') {
+            let mut accent = if valid_color(&self.settings.accent_color) {
                 parse_color(&self.settings.accent_color)
             } else {
                 self.theme.accent_color()
@@ -2529,6 +2789,21 @@ impl ResourcesApp {
                     .text(self.i18n.t("animation")),
             )
             .changed();
+        // `taskbar_offset` positions the taskbar strip above the
+        // screen bottom (see `window_target`) but had no Settings
+        // control, so lifting the strip clear of the Windows
+        // taskbar meant hand-editing settings.json. The range
+        // matches `normalize`'s clamp so a hand-edited value is
+        // never silently shrunk by showing the control; the new
+        // offset applies live via the window-target comparison.
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut self.settings.taskbar_offset, 0.0..=1000.0)
+                    .step_by(1.0)
+                    .text(self.i18n.t("taskbar_offset")),
+            )
+            .changed();
+        ui.label(RichText::new(self.i18n.t("taskbar_offset_hint")).color(self.theme.muted_color()));
         ui.horizontal_wrapped(|ui| {
             changed |= ui
                 .checkbox(
@@ -2571,12 +2846,6 @@ impl ResourcesApp {
                 .changed();
             changed |= ui
                 .checkbox(
-                    &mut self.settings.ignore_smb_traffic,
-                    self.i18n.t("ignore_smb"),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
                     &mut self.settings.fps_enabled,
                     self.i18n.t("fps_presentmon"),
                 )
@@ -2587,6 +2856,17 @@ impl ResourcesApp {
                     self.i18n.t("auto_update"),
                 )
                 .changed();
+            #[cfg(windows)]
+            if ui
+                .checkbox(
+                    &mut self.settings.hide_tray_icon,
+                    self.i18n.t("hide_tray_icon"),
+                )
+                .changed()
+            {
+                changed = true;
+                self.sync_tray();
+            }
         });
         ui.horizontal(|ui| {
             ui.label(self.i18n.t("presentmon_path"));
@@ -2646,33 +2926,57 @@ impl ResourcesApp {
         });
         ui.separator();
         ui.heading(self.i18n.t("web_server"));
-        changed |= ui
+        if ui
             .checkbox(&mut self.settings.web_enabled, self.i18n.t("web_enabled"))
-            .changed();
+            .changed()
+        {
+            changed = true;
+            self.sync_web_server();
+        }
         ui.horizontal(|ui| {
             ui.label(self.i18n.t("bind"));
-            changed |= ui
-                .text_edit_singleline(&mut self.settings.web_bind)
-                .changed();
+            let bind_response = ui.text_edit_singleline(&mut self.settings.web_bind);
+            changed |= bind_response.changed();
             ui.label(self.i18n.t("port"));
-            changed |= ui
-                .add(egui::DragValue::new(&mut self.settings.web_port).range(1024..=65535))
-                .changed();
+            let port_response =
+                ui.add(egui::DragValue::new(&mut self.settings.web_port).range(1024..=65535));
+            changed |= port_response.changed();
+            // Apply a finished bind/port edit to a running server
+            // (on focus loss, not per keystroke: half-typed binds
+            // must not restart it). Editing these fields used to
+            // only persist them, so the server kept serving the
+            // old endpoint — narrowing a LAN bind to loopback did
+            // not actually narrow anything until the next launch.
+            if bind_response.lost_focus() || port_response.lost_focus() {
+                self.sync_web_server();
+            }
         });
         ui.label(RichText::new(self.i18n.t("web_note")).color(self.theme.muted_color()));
         ui.horizontal(|ui| {
             if ui.button(self.i18n.t("web_start")).clicked() {
+                // Restart with the current bind/port, and record the
+                // intent: a server started here used to leave the
+                // checkbox unticked while it served, and vanish on
+                // the next launch.
                 self.web = None;
-                self.start_web();
+                self.settings.web_enabled = true;
+                changed = true;
+                self.sync_web_server();
             }
             if ui.button(self.i18n.t("web_stop")).clicked() {
-                self.web = None;
-                self.status = self.i18n.t("web_stopped").into();
+                self.settings.web_enabled = false;
+                changed = true;
+                if self.web.is_some() {
+                    self.sync_web_server();
+                } else {
+                    self.status = self.i18n.t("web_stopped").into();
+                }
             }
             if let Some(web) = &self.web
                 && ui.button(self.i18n.t("web_open")).clicked()
+                && let Some(status) = open_url_status(&web.address, open::that(&web.address))
             {
-                let _ = open::that(&web.address);
+                self.status = status;
             }
         });
         ui.separator();
@@ -2719,11 +3023,121 @@ impl ResourcesApp {
                 )
                 .changed();
         });
-        for rule in &mut self.settings.alert_rules {
-            ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut rule.enabled, &rule.name).changed();
-                ui.label(&rule.metric);
-                ui.label(&rule.operator);
+        // Disk and network rate thresholds colour the panel tiles
+        // (see `threshold_color`) but had no Settings control, so
+        // the only way to change when a disk or link turns warn/crit
+        // was hand-editing settings.json — unlike load/temp above.
+        // Values are MiB/s, matching the `*_mb` fields.
+        ui.horizontal(|ui| {
+            ui.label(self.i18n.t("disk_warn_crit"));
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.disk_warn_mb)
+                        .range(0.0..=10_000.0)
+                        .suffix(" MiB/s"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.disk_crit_mb)
+                        .range(0.0..=10_000.0)
+                        .suffix(" MiB/s"),
+                )
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label(self.i18n.t("net_down_warn_crit"));
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.net_down_warn_mb)
+                        .range(0.0..=10_000.0)
+                        .suffix(" MiB/s"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.net_down_crit_mb)
+                        .range(0.0..=10_000.0)
+                        .suffix(" MiB/s"),
+                )
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label(self.i18n.t("net_up_warn_crit"));
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.net_up_warn_mb)
+                        .range(0.0..=10_000.0)
+                        .suffix(" MiB/s"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.thresholds.net_up_crit_mb)
+                        .range(0.0..=10_000.0)
+                        .suffix(" MiB/s"),
+                )
+                .changed();
+        });
+        // Alert rules used to be only half-editable here: name,
+        // metric and operator were labels and the cooldown had no
+        // control at all, so adding/deleting a rule, retargeting
+        // one, or repairing a rule `normalize` disabled for an
+        // unrecognised hand-edited operator (`==`) all meant
+        // hand-editing settings.json — re-ticking its checkbox
+        // just disabled it again on the next normalize.
+        let metric_keys: Vec<String> = self
+            .settings
+            .metrics
+            .iter()
+            .map(|metric| metric.key.clone())
+            .collect();
+        let mut remove_rule: Option<usize> = None;
+        for (index, rule) in self.settings.alert_rules.iter_mut().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui.checkbox(&mut rule.enabled, "").changed();
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut rule.name)
+                            .hint_text(self.i18n.t("rule_new_name"))
+                            .desired_width(140.0),
+                    )
+                    .changed();
+                // Keep a metric the configured list does not name
+                // (a plugin metric from settings.json) selectable
+                // instead of showing a combo with no matching entry.
+                let mut options = metric_keys.clone();
+                if !options.contains(&rule.metric) {
+                    options.push(rule.metric.clone());
+                }
+                egui::ComboBox::from_id_salt(format!("rule-metric-{index}"))
+                    .selected_text(rule.metric.clone())
+                    .show_ui(ui, |ui| {
+                        for key in options {
+                            if ui
+                                .selectable_value(&mut rule.metric, key.clone(), key)
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                egui::ComboBox::from_id_salt(format!("rule-operator-{index}"))
+                    .selected_text(rule.operator.clone())
+                    .show_ui(ui, |ui| {
+                        for operator in [">=", ">", "<=", "<"] {
+                            if ui
+                                .selectable_value(
+                                    &mut rule.operator,
+                                    operator.to_string(),
+                                    operator,
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
                 changed |= ui.add(egui::DragValue::new(&mut rule.threshold)).changed();
                 ui.label(self.i18n.t("for_duration"));
                 changed |= ui
@@ -2733,7 +3147,27 @@ impl ResourcesApp {
                             .suffix("s"),
                     )
                     .changed();
+                ui.label(self.i18n.t("rule_cooldown"));
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut rule.cooldown_secs)
+                            .range(0..=7 * 24 * 60 * 60)
+                            .suffix("s"),
+                    )
+                    .changed();
+                if ui.small_button("×").clicked() {
+                    remove_rule = Some(index);
+                }
             });
+        }
+        if let Some(index) = remove_rule {
+            self.settings.alert_rules.remove(index);
+            changed = true;
+        }
+        if ui.button(self.i18n.t("rule_add")).clicked() {
+            let name = self.i18n.t("rule_new_name").to_string();
+            self.settings.add_alert_rule(&name);
+            changed = true;
         }
         ui.separator();
         ui.heading(self.i18n.t("metrics_config"));
@@ -2768,6 +3202,48 @@ impl ResourcesApp {
                 changed = true;
             }
         }
+        ui.separator();
+        ui.heading(self.i18n.t("group_aliases"));
+        ui.label(RichText::new(self.i18n.t("group_aliases_hint")).color(self.theme.muted_color()));
+        let mut remove_alias: Option<String> = None;
+        for (name, alias) in &mut self.settings.group_aliases {
+            ui.horizontal(|ui| {
+                ui.label(name.as_str());
+                changed |= ui.text_edit_singleline(alias).changed();
+                if ui.small_button("×").clicked() {
+                    remove_alias = Some(name.clone());
+                }
+            });
+        }
+        if let Some(name) = remove_alias {
+            self.settings.group_aliases.remove(&name);
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.alias_draft_name)
+                    .hint_text(self.i18n.t("alias_process_name"))
+                    .desired_width(160.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.alias_draft_value)
+                    .hint_text(self.i18n.t("alias_display_name"))
+                    .desired_width(160.0),
+            );
+            let draft_ready = !self.alias_draft_name.trim().is_empty()
+                && !self.alias_draft_value.trim().is_empty();
+            if ui
+                .add_enabled(draft_ready, egui::Button::new(self.i18n.t("alias_add")))
+                .clicked()
+                && self
+                    .settings
+                    .set_process_alias(&self.alias_draft_name, &self.alias_draft_value)
+            {
+                self.alias_draft_name.clear();
+                self.alias_draft_value.clear();
+                changed = true;
+            }
+        });
         ui.separator();
         self.theme_editor_ui(ui, &mut changed);
         if ui.button(self.i18n.t("save")).clicked() {
@@ -2878,30 +3354,191 @@ impl ResourcesApp {
             });
         if confirmed {
             self.status = match action {
-                ConfirmAction::KillProcess(pid, start, _) => {
-                    let _ = self.command_tx.send(CollectorCommand::Kill(pid, start));
-                    "ending process…".into()
-                }
-                ConfirmAction::KillProcessTree(pid, start, _, _) => {
-                    let _ = self.command_tx.send(CollectorCommand::KillTree(pid, start));
-                    "ending process tree…".into()
-                }
-                ConfirmAction::RestartExplorer => platform::restart_explorer()
-                    .map(|_| "Explorer restarted".into())
-                    .unwrap_or_else(|e| e),
-                ConfirmAction::CleanTemp => platform::clean_temp().unwrap_or_else(|e| e),
+                ConfirmAction::KillProcess(pid, start, _) => queue_collector_command(
+                    &self.command_tx,
+                    CollectorCommand::Kill(pid, start),
+                    "ending process…".into(),
+                )
+                .unwrap_or_else(|e| e),
+                ConfirmAction::KillProcessTree(pid, start, _, _) => queue_collector_command(
+                    &self.command_tx,
+                    CollectorCommand::KillTree(pid, start),
+                    "ending process tree…".into(),
+                )
+                .unwrap_or_else(|e| e),
+                // These three can take seconds (a large Temp tree,
+                // opening every process, waiting on taskkill), so
+                // they run on a worker thread instead of freezing
+                // the panel; the result lands in the status line
+                // via `poll_status_job`.
+                ConfirmAction::RestartExplorer => self
+                    .start_toolbox_job("restarting Explorer…", || {
+                        platform::restart_explorer().unwrap_or_else(|e| e)
+                    }),
+                ConfirmAction::CleanTemp => self.start_toolbox_job("cleaning temp…", || {
+                    platform::clean_temp().unwrap_or_else(|e| e)
+                }),
                 ConfirmAction::Shutdown(minutes) => platform::schedule_shutdown(minutes)
                     .map(|_| format!("shutdown scheduled in {minutes} minutes"))
                     .unwrap_or_else(|e| e),
                 ConfirmAction::CleanMemory => {
                     let ids: Vec<u32> = self.snapshot.processes.iter().map(|p| p.pid).collect();
-                    platform::clean_memory(&ids).unwrap_or_else(|e| e)
+                    self.start_toolbox_job("trimming working sets…", move || {
+                        platform::clean_memory(&ids).unwrap_or_else(|e| e)
+                    })
                 }
             };
             self.confirm = None;
         } else if cancelled || !open {
             self.confirm = None;
         }
+    }
+}
+
+/// Resolve a prevent-sleep checkbox toggle against the platform
+/// result, returning the checkbox state to keep and the status to
+/// show. A refused toggle reverts the checkbox: it used to stay
+/// ticked on failure (and on non-Windows, where the call was a
+/// no-op), claiming sleep was prevented while the machine could
+/// still sleep.
+fn prevent_sleep_toggle(enabled: bool, result: Result<(), String>) -> (bool, String) {
+    match result {
+        Ok(()) => (
+            enabled,
+            if enabled {
+                "prevent sleep/display off enabled".into()
+            } else {
+                "prevent sleep/display off disabled".into()
+            },
+        ),
+        Err(e) => (!enabled, e),
+    }
+}
+
+/// What syncing the web server to the settings has to do, given
+/// whether a server is currently running and whether it already
+/// serves the configured bind/port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebSyncAction {
+    Start,
+    Restart,
+    Stop,
+    None,
+}
+
+fn web_sync_action(enabled: bool, running: bool, endpoint_current: bool) -> WebSyncAction {
+    match (enabled, running, endpoint_current) {
+        (true, false, _) => WebSyncAction::Start,
+        // Running but on the old bind/port: an edit must move the
+        // server, not just persist for the next launch.
+        (true, true, false) => WebSyncAction::Restart,
+        (false, true, _) => WebSyncAction::Stop,
+        _ => WebSyncAction::None,
+    }
+}
+
+/// What syncing the tray icon to `hide_tray_icon` has to do,
+/// given whether an icon currently exists. The setting used to be
+/// read only at startup (and had no UI control), so hiding or
+/// restoring the icon meant hand-editing settings.json and
+/// restarting.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraySyncAction {
+    Create,
+    Remove,
+    None,
+}
+
+#[cfg(any(windows, test))]
+fn tray_sync_action(hide_tray_icon: bool, tray_present: bool) -> TraySyncAction {
+    match (hide_tray_icon, tray_present) {
+        (false, false) => TraySyncAction::Create,
+        (true, true) => TraySyncAction::Remove,
+        _ => TraySyncAction::None,
+    }
+}
+
+/// Status to show after asking the OS to open `url` in a browser
+/// (Open GitHub, Open web monitor). `None` on success — the
+/// browser window is feedback enough. On failure the result used
+/// to be discarded with `let _ =`, so a machine with no default
+/// browser (or a broken handler registration) made the click do
+/// nothing at all, with no hint why and, for the web monitor, no
+/// address to fall back to. The failure status carries the reason
+/// and the full address so it can be copied into a browser by
+/// hand; for the web monitor that address includes the token,
+/// which the status line already shows when the server starts.
+fn open_url_status(url: &str, result: std::io::Result<()>) -> Option<String> {
+    result.err().map(|e| {
+        format!("could not open a browser ({e}); copy this address into one manually: {url}")
+    })
+}
+
+/// Queue a process action (end process/tree, set priority or
+/// affinity) for the collector thread, returning the status to
+/// show. `Err` carries the failure status when the collector
+/// thread is gone: the send used to be discarded with `let _ =`,
+/// so a dead collector still left the status claiming "ending
+/// process…" / the new priority, and the affinity submenu showed
+/// a mask that was never applied.
+fn queue_collector_command(
+    tx: &mpsc::Sender<CollectorCommand>,
+    command: CollectorCommand,
+    queued_status: String,
+) -> Result<String, String> {
+    tx.send(command).map(|()| queued_status).map_err(|_| {
+        "collector is not running; the action was not performed (restart ResourcesMonitor)".into()
+    })
+}
+
+/// Spawn a background job whose return value is the status
+/// message to show when it finishes (toolbox actions, the update
+/// check).
+fn spawn_status_job(job: impl FnOnce() -> String + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(job());
+    });
+    rx
+}
+
+/// Start a status job unless one is already in flight on `rx`.
+/// Returns whether it started. Refusing the second start (instead
+/// of replacing the receiver) keeps the first job's result from
+/// being discarded and avoids duplicate work — parallel update
+/// checks against the GitHub API, or two toolbox actions at once.
+fn start_status_job(
+    rx: &mut Option<mpsc::Receiver<String>>,
+    job: impl FnOnce() -> String + Send + 'static,
+) -> bool {
+    if rx.is_some() {
+        return false;
+    }
+    *rx = Some(spawn_status_job(job));
+    true
+}
+
+/// Poll the status job in flight. Returns the status message
+/// once the job finishes (or `failure_message` if its worker died
+/// without sending, so the buttons are not left disabled for the
+/// rest of the session); `None` while it is still running or none
+/// was started. The receiver is cleared in both terminal cases.
+fn poll_status_job(
+    rx: &mut Option<mpsc::Receiver<String>>,
+    failure_message: &str,
+) -> Option<String> {
+    let receiver = rx.as_ref()?;
+    match receiver.try_recv() {
+        Ok(message) => {
+            *rx = None;
+            Some(message)
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            *rx = None;
+            Some(failure_message.into())
+        }
+        Err(mpsc::TryRecvError::Empty) => None,
     }
 }
 
@@ -3306,10 +3943,12 @@ fn create_tray(i18n: &I18n) -> Option<tray_icon::TrayIcon> {
 #[cfg(test)]
 mod app_tests {
     use super::{
-        DisplayMode, Duration, Instant, MAX_CHART_POINTS, SETTINGS_SAVE_DEBOUNCE,
-        SNAPSHOT_QUEUE_CAPACITY, Settings, Snapshot, SnapshotQueue, Theme, Vec2,
-        WEB_HISTORY_SYNC_INTERVAL, clamped_window_position, downsample_series, egui,
-        history_sync_due, settings_save_due, threshold_color, upsert_edited_theme,
+        CollectorCommand, DisplayMode, Duration, Instant, MAX_CHART_POINTS, SETTINGS_SAVE_DEBOUNCE,
+        SNAPSHOT_QUEUE_CAPACITY, Settings, Snapshot, SnapshotQueue, Theme, TraySyncAction, Vec2,
+        WEB_HISTORY_SYNC_INTERVAL, WebSyncAction, clamped_window_position, downsample_series, egui,
+        history_sync_due, mpsc, open_url_status, poll_status_job, prevent_sleep_toggle,
+        queue_collector_command, settings_save_due, spawn_status_job, start_status_job,
+        threshold_color, tray_sync_action, upsert_edited_theme, web_sync_action,
         window_position_changed, window_target,
     };
 
@@ -3629,5 +4268,182 @@ mod app_tests {
             Some([100.0, 200.0]),
             [100.0, 150.0]
         ));
+    }
+
+    #[test]
+    fn status_job_is_single_flight_reports_once_and_clears() {
+        // No job: nothing to report.
+        let mut rx: Option<mpsc::Receiver<String>> = None;
+        assert_eq!(
+            poll_status_job(&mut rx, "toolbox action failed unexpectedly"),
+            None
+        );
+
+        // Still running: receiver stays so the buttons remain
+        // disabled and the result is not lost.
+        let (tx, receiver) = mpsc::channel::<String>();
+        let mut rx = Some(receiver);
+        assert_eq!(
+            poll_status_job(&mut rx, "toolbox action failed unexpectedly"),
+            None
+        );
+        assert!(rx.is_some());
+
+        // Finished: the job's message is reported exactly once.
+        tx.send("Removed 3 temporary files".into()).unwrap();
+        assert_eq!(
+            poll_status_job(&mut rx, "toolbox action failed unexpectedly").as_deref(),
+            Some("Removed 3 temporary files")
+        );
+        assert!(rx.is_none());
+        assert_eq!(
+            poll_status_job(&mut rx, "toolbox action failed unexpectedly"),
+            None
+        );
+
+        // Worker died without sending (panic): report the failure
+        // and clear instead of disabling the toolbox forever.
+        let (tx, receiver) = mpsc::channel::<String>();
+        drop(tx);
+        let mut rx = Some(receiver);
+        assert_eq!(
+            poll_status_job(&mut rx, "toolbox action failed unexpectedly").as_deref(),
+            Some("toolbox action failed unexpectedly")
+        );
+        assert!(rx.is_none());
+
+        // The spawned form delivers the job's return value.
+        let mut rx = Some(spawn_status_job(|| "done".into()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(message) = poll_status_job(&mut rx, "toolbox action failed unexpectedly") {
+                assert_eq!(message, "done");
+                break;
+            }
+            assert!(Instant::now() < deadline, "toolbox job never reported");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rx.is_none());
+
+        // Single-flight: a second start while one is in flight is
+        // refused and does not replace the receiver, so the first
+        // job's result still lands (the update check used to spawn
+        // a parallel request and discard it). After it reports, a
+        // new job may start.
+        let mut rx: Option<mpsc::Receiver<String>> = None;
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        assert!(start_status_job(&mut rx, move || {
+            let _ = release_rx.recv();
+            "first".into()
+        }));
+        assert!(!start_status_job(&mut rx, || "second".into()));
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(message) = poll_status_job(&mut rx, "toolbox action failed unexpectedly") {
+                assert_eq!(message, "first");
+                break;
+            }
+            assert!(Instant::now() < deadline, "first job never reported");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start_status_job(&mut rx, || "third".into()));
+    }
+
+    #[test]
+    fn collector_command_reports_a_dead_collector_instead_of_claiming_success() {
+        // Live collector: the command is queued and the caller's
+        // in-progress status is shown.
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(
+            queue_collector_command(&tx, CollectorCommand::Kill(42, 7), "ending process…".into()),
+            Ok("ending process…".into())
+        );
+        assert_eq!(rx.recv().unwrap(), CollectorCommand::Kill(42, 7));
+
+        // Collector thread gone: report that nothing was done
+        // instead of the in-progress/success wording, so e.g. an
+        // end-process click is not mistaken for a kill in flight.
+        drop(rx);
+        let status = queue_collector_command(
+            &tx,
+            CollectorCommand::KillTree(42, 7),
+            "ending process tree…".into(),
+        )
+        .unwrap_err();
+        assert!(status.contains("not performed"), "{status}");
+    }
+
+    #[test]
+    fn a_refused_prevent_sleep_toggle_reverts_the_checkbox() {
+        // Applied: the checkbox keeps the new state.
+        let (keep, status) = prevent_sleep_toggle(true, Ok(()));
+        assert!(keep);
+        assert!(status.contains("enabled"), "{status}");
+        let (keep, status) = prevent_sleep_toggle(false, Ok(()));
+        assert!(!keep);
+        assert!(status.contains("disabled"), "{status}");
+        // Refused (e.g. non-Windows, or SetThreadExecutionState
+        // failing): the checkbox reverts instead of claiming sleep
+        // is prevented, and the reason reaches the status line.
+        let (keep, status) = prevent_sleep_toggle(true, Err("only supported on Windows".into()));
+        assert!(!keep);
+        assert!(status.contains("only supported"), "{status}");
+        // A failed release keeps it ticked: prevention may still
+        // be active.
+        let (keep, _) = prevent_sleep_toggle(false, Err("may still be active".into()));
+        assert!(keep);
+    }
+
+    #[test]
+    fn a_failed_browser_open_reports_the_reason_and_the_address() {
+        // Success: no status change, the browser is the feedback.
+        assert_eq!(open_url_status("https://example.invalid/", Ok(())), None);
+        // Failure (no default browser, broken handler): the click
+        // used to do nothing at all. Now the reason and the full
+        // address reach the status line for manual copying.
+        let status = open_url_status(
+            "http://127.0.0.1:8765/?token=abc",
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no default browser",
+            )),
+        )
+        .unwrap();
+        assert!(status.contains("no default browser"), "{status}");
+        assert!(
+            status.contains("http://127.0.0.1:8765/?token=abc"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn web_checkbox_and_server_stay_in_sync() {
+        // Checking the box starts a server that is not running;
+        // unchecking stops one that is. The checkbox used to only
+        // persist the flag, so unchecking left the server serving
+        // while the UI claimed it was disabled.
+        assert_eq!(web_sync_action(true, false, false), WebSyncAction::Start);
+        assert_eq!(web_sync_action(false, true, true), WebSyncAction::Stop);
+        assert_eq!(web_sync_action(false, true, false), WebSyncAction::Stop);
+        assert_eq!(web_sync_action(true, true, true), WebSyncAction::None);
+        assert_eq!(web_sync_action(false, false, false), WebSyncAction::None);
+        // Editing the bind/port of a running server restarts it on
+        // the new endpoint instead of only persisting the values
+        // (narrowing a LAN bind to loopback used to leave the
+        // server LAN-reachable until the next launch).
+        assert_eq!(web_sync_action(true, true, false), WebSyncAction::Restart);
+    }
+
+    #[test]
+    fn tray_icon_follows_the_hide_setting() {
+        // Unhiding with no icon creates one; hiding with an icon
+        // removes it. The setting used to be startup-only with no
+        // UI control, so neither could happen without editing
+        // settings.json and restarting.
+        assert_eq!(tray_sync_action(false, false), TraySyncAction::Create);
+        assert_eq!(tray_sync_action(true, true), TraySyncAction::Remove);
+        assert_eq!(tray_sync_action(false, true), TraySyncAction::None);
+        assert_eq!(tray_sync_action(true, false), TraySyncAction::None);
     }
 }

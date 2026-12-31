@@ -181,6 +181,11 @@ pub struct PluginResult {
     /// (`1,234,567`, `65%`, `21.5°C`) and no longer parse as
     /// numbers, so a rule on a formatted output never fired.
     pub values: BTreeMap<String, f64>,
+    /// Declared output labels keyed like `metrics` (the label
+    /// template rendered against the response). Computed on every
+    /// successful run but never carried out of the engine, so the
+    /// panel showed the raw `plugin.<id>.<key>` identity instead of
+    /// the label the plugin declared ("Public IP").
     pub labels: BTreeMap<String, String>,
     pub error: Option<String>,
     pub latency_ms: u128,
@@ -382,9 +387,14 @@ impl PluginEngine {
         enabled: &BTreeMap<String, bool>,
         inputs: &BTreeMap<String, BTreeMap<String, String>>,
         intervals: &BTreeMap<String, u64>,
-    ) -> (BTreeMap<String, String>, BTreeMap<String, f64>) {
+    ) -> (
+        BTreeMap<String, String>,
+        BTreeMap<String, f64>,
+        BTreeMap<String, String>,
+    ) {
         let mut metrics = BTreeMap::new();
         let mut values = BTreeMap::new();
+        let mut labels = BTreeMap::new();
         for template in self.templates.clone() {
             if !enabled.get(&template.id).copied().unwrap_or(false) {
                 // Drop the stale result too: the caller surfaces every
@@ -436,9 +446,10 @@ impl PluginEngine {
             if let Some(result) = self.results.get(&template.id) {
                 metrics.extend(result.metrics.clone());
                 values.extend(result.values.clone());
+                labels.extend(result.labels.clone());
             }
         }
-        (metrics, values)
+        (metrics, values, labels)
     }
     fn execute(
         &mut self,
@@ -1889,7 +1900,8 @@ mod tests {
             results: BTreeMap::new(),
         };
         let enabled = BTreeMap::from([("t".to_string(), true)]);
-        let (metrics, values) = engine.poll(&enabled, &BTreeMap::new(), &BTreeMap::new());
+        let (metrics, values, labels) = engine.poll(&enabled, &BTreeMap::new(), &BTreeMap::new());
+        assert!(labels.is_empty());
         assert!(metrics.is_empty());
         assert!(values.is_empty());
         assert!(engine.last_run.is_empty());
@@ -1901,6 +1913,42 @@ mod tests {
         // outlive the plugin being switched off.
         engine.poll(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
         assert!(engine.results.is_empty());
+    }
+
+    #[test]
+    fn poll_carries_declared_output_labels() {
+        // `execute` rendered each output's declared label into
+        // `PluginResult.labels`, but `poll` never carried it out of
+        // the engine, so the panel showed the raw
+        // `plugin.<id>.<key>` identity instead of e.g. "Public IP".
+        // A result already in hand and not yet due again must come
+        // back with its labels alongside metrics and values.
+        let template: PluginTemplate = serde_json::from_str(
+            r#"{"id":"t","execution":{"type":"http","url":"https://example.com"},
+                "outputs":[{"key":"ip","label":"Public IP","path":"$.ip"}]}"#,
+        )
+        .unwrap();
+        let mut engine = PluginEngine {
+            templates: vec![template],
+            load_errors: Vec::new(),
+            last_run: BTreeMap::from([("t".to_string(), Instant::now())]),
+            cache: BTreeMap::new(),
+            results: BTreeMap::from([(
+                "t".to_string(),
+                PluginResult {
+                    metrics: BTreeMap::from([(
+                        "plugin.t.ip".to_string(),
+                        "203.0.113.7".to_string(),
+                    )]),
+                    labels: BTreeMap::from([("plugin.t.ip".to_string(), "Public IP".to_string())]),
+                    ..Default::default()
+                },
+            )]),
+        };
+        let enabled = BTreeMap::from([("t".to_string(), true)]);
+        let (metrics, _values, labels) = engine.poll(&enabled, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(metrics["plugin.t.ip"], "203.0.113.7");
+        assert_eq!(labels["plugin.t.ip"], "Public IP");
     }
 
     fn step_with_extract(response_format: &str, extract: &[(&str, &str)]) -> PluginStep {

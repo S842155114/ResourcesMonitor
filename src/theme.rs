@@ -77,6 +77,24 @@ impl Theme {
             Self::minimal_dark(),
         ]
     }
+    /// Find a theme by the name recorded in settings. Exact match
+    /// first; then trimmed and case-insensitive, so a hand-edited
+    /// `"minimal dark"` or `" Minimal Dark "` in settings.json
+    /// selects the theme it names instead of silently falling
+    /// back to the first theme in the list. Callers canonicalize
+    /// the recorded name to the matched theme's, so the dropdown
+    /// and the "Minimal System" OS-following check (both exact)
+    /// agree with what is actually applied. A name that matches
+    /// nothing (a deleted custom theme) stays unmatched and
+    /// visible rather than being rewritten.
+    pub fn find<'a>(themes: &'a [Self], name: &str) -> Option<&'a Self> {
+        themes.iter().find(|t| t.name == name).or_else(|| {
+            let wanted = name.trim();
+            themes
+                .iter()
+                .find(|t| t.name.trim().eq_ignore_ascii_case(wanted))
+        })
+    }
     /// Map any legacy/custom theme onto the minimal design: keep its name,
     /// its light/dark character and its accent colour; everything else
     /// becomes the neutral minimal palette so old gaudy themes cannot
@@ -91,8 +109,13 @@ impl Theme {
             Self::minimal_light()
         };
         theme.name = self.name.clone();
-        if self.accent.starts_with('#') {
-            theme.accent = self.accent.clone();
+        // `parse_color` accepts a bare hex value (no '#'), and a
+        // theme file may declare one; requiring the '#' here
+        // silently dropped that accent for the palette default.
+        // An invalid value keeps the palette accent instead of
+        // parsing to white.
+        if valid_color(&self.accent) {
+            theme.accent = self.accent.trim().to_string();
         }
         theme
     }
@@ -299,7 +322,7 @@ impl Theme {
 }
 /// Whether `value` is a colour [`parse_color`] can read
 /// (`#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`, '#' optional).
-fn valid_color(value: &str) -> bool {
+pub fn valid_color(value: &str) -> bool {
     let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
     matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -372,6 +395,40 @@ mod tests {
         assert_eq!(legacy.name, "Old");
         assert_eq!(legacy.accent, "#FB7185");
         assert_eq!(legacy.background, Theme::minimal_dark().background);
+        // A bare hex accent (no '#') is a valid colour and is
+        // kept; requiring the '#' used to drop it silently. An
+        // invalid accent keeps the palette accent, not white.
+        let bare =
+            Theme::from_json(r##"{"name":"Bare","background":"#2A1230","accent":"FB7185"}"##)
+                .unwrap()
+                .minimalized();
+        assert_eq!(bare.accent, "FB7185");
+        assert!(valid_color(&bare.accent));
+        assert!(!valid_color("#12345"));
+        assert!(!valid_color(""));
+    }
+    #[test]
+    fn find_matches_hand_edited_theme_name() {
+        let themes = Theme::builtins();
+        // Exact, then trimmed/case-insensitive: a hand-edited
+        // settings.json spelling selects the theme it names
+        // instead of silently falling back to the first theme.
+        assert_eq!(
+            Theme::find(&themes, "Minimal Dark").unwrap().name,
+            "Minimal Dark"
+        );
+        assert_eq!(
+            Theme::find(&themes, "minimal dark").unwrap().name,
+            "Minimal Dark"
+        );
+        assert_eq!(
+            Theme::find(&themes, "  MINIMAL SYSTEM ").unwrap().name,
+            "Minimal System"
+        );
+        // A deleted custom theme matches nothing and stays
+        // visible under its recorded name.
+        assert!(Theme::find(&themes, "Gone").is_none());
+        assert!(Theme::find(&themes, "").is_none());
     }
     #[test]
     fn user_saved_themes_load_verbatim_bundled_themes_minimalize() {

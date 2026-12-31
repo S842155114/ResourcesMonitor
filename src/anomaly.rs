@@ -102,12 +102,18 @@ impl AnomalyEngine {
                 }
                 continue;
             };
+            // An unrecognised operator never matches. It used to
+            // fall back to `>=`, so a hand-edited `=<` or `==` in
+            // settings.json silently inverted the comparison;
+            // `Settings::normalize` canonicalizes the known
+            // spellings and disables the rest, and this is the
+            // second line of defence for rules built without it.
             let matched = match rule.operator.as_str() {
                 ">" => value > rule.threshold,
                 ">=" => value >= rule.threshold,
                 "<" => value < rule.threshold,
                 "<=" => value <= rule.threshold,
-                _ => value >= rule.threshold,
+                _ => false,
             };
             let state = self.states.entry(format!("rule:{}", rule.id)).or_default();
             if matched {
@@ -264,6 +270,30 @@ mod tests {
         );
         s.timestamp_unix_ms = 2000;
         assert_eq!(e.evaluate(&s, &[rule], 85.0, false).len(), 1);
+    }
+    #[test]
+    fn unknown_rule_operator_never_matches() {
+        // An unrecognised operator used to fall back to `>=`, so a
+        // hand-edited `==` (or a `=<` that reached the engine
+        // without normalize) fired on high values the user never
+        // asked to watch. It must match nothing instead.
+        let mut e = AnomalyEngine::default();
+        let mut s = Snapshot::default();
+        s.cpu.usage_percent = 99.0;
+        let rule = AlertRule {
+            operator: "==".into(),
+            duration_secs: 0,
+            cooldown_secs: 0,
+            ..Default::default()
+        };
+        for t in [0, 60_000] {
+            s.timestamp_unix_ms = t;
+            assert!(
+                e.evaluate(&s, std::slice::from_ref(&rule), 85.0, false)
+                    .is_empty(),
+                "must not fire at t={t}"
+            );
+        }
     }
     #[test]
     fn absurd_rule_duration_never_fires_immediately() {

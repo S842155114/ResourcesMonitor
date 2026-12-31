@@ -52,7 +52,7 @@ beats invented data.
 ### Download
 
 Grab `ResourcesMonitor-<version>-windows-x64.zip` from Releases (verify it
-against the matching `.sha256` file), extract, and run the executable. Configuration and history live in the user config/data directories; nothing is written to the registry except the optional "start with Windows" entry. Plugin `password`/`secret` inputs and the web token are session-only and are not written to `settings.json`.
+against the matching `.sha256` file), extract, and run the executable. Configuration and history live in the user config/data directories; nothing is written to the registry except the optional "start with Windows" entry. Plugin `password`/`secret` inputs and the generated web token are session-only and are not written to `settings.json`; a `web_token` (16+ characters) you set in `settings.json` yourself is used as-is and kept there, so bookmarks and Prometheus scrape configs stay valid across restarts.
 
 ### Build from source
 

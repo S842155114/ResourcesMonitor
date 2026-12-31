@@ -37,7 +37,43 @@ pub fn run() -> SpeedResult {
         jitter_ms: jitter,
         download_mbps: download,
         upload_mbps: upload,
-        message: "Cloudflare speed endpoints; traffic counts toward your connection usage.".into(),
+        message: result_message(latency, download, upload),
+    }
+}
+/// Status line for a finished run. Every stage failing (offline,
+/// endpoint blocked, captive portal) used to report the same
+/// success wording as a clean run, with four dashes as the only
+/// hint anything went wrong; a partial run likewise hid which
+/// stage failed. Say so plainly instead.
+fn result_message(
+    latency_ms: Option<f64>,
+    download_mbps: Option<f64>,
+    upload_mbps: Option<f64>,
+) -> String {
+    match (latency_ms, download_mbps, upload_mbps) {
+        (None, None, None) => "Speed test failed: could not reach the Cloudflare speed endpoints. \
+             Check the connection and try again."
+            .into(),
+        (Some(_), Some(_), Some(_)) => {
+            "Cloudflare speed endpoints; traffic counts toward your connection usage.".into()
+        }
+        _ => {
+            let mut failed = Vec::new();
+            if latency_ms.is_none() {
+                failed.push("latency");
+            }
+            if download_mbps.is_none() {
+                failed.push("download");
+            }
+            if upload_mbps.is_none() {
+                failed.push("upload");
+            }
+            format!(
+                "Speed test partially failed ({}); the other results are shown. \
+                 Traffic counts toward your connection usage.",
+                failed.join(", ")
+            )
+        }
     }
 }
 /// One empty download, timed. The (empty) body is consumed so the
@@ -138,6 +174,15 @@ mod tests {
         let (latency, jitter) = latency_stats(&[10.0, 14.0, 11.0]);
         assert_eq!(latency, Some(35.0 / 3.0));
         assert_eq!(jitter, Some(3.5));
+    }
+    #[test]
+    fn result_message_reports_failure_and_partial_failure() {
+        // All stages failing must not read as success.
+        assert!(result_message(None, None, None).contains("failed"));
+        let partial = result_message(Some(10.0), None, Some(20.0));
+        assert!(partial.contains("partially failed (download)"), "{partial}");
+        let clean = result_message(Some(10.0), Some(100.0), Some(20.0));
+        assert!(!clean.contains("failed"), "{clean}");
     }
     #[test]
     fn transfer_mbps_rejects_empty_or_instant() {

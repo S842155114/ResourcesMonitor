@@ -297,6 +297,12 @@ pub struct Snapshot {
     /// value is a finite number appear here.
     #[serde(default)]
     pub plugin_metric_values: BTreeMap<String, f64>,
+    /// Declared plugin output labels keyed like `plugin_metrics`,
+    /// so the panel (and `/api/snapshot` consumers) can show the
+    /// label the plugin declared instead of the raw
+    /// `plugin.<id>.<key>` identity.
+    #[serde(default)]
+    pub plugin_metric_labels: BTreeMap<String, String>,
     pub warnings: Vec<String>,
 }
 impl Default for Snapshot {
@@ -328,6 +334,7 @@ impl Default for Snapshot {
             processes: vec![],
             plugin_metrics: BTreeMap::new(),
             plugin_metric_values: BTreeMap::new(),
+            plugin_metric_labels: BTreeMap::new(),
             warnings: vec![],
         }
     }

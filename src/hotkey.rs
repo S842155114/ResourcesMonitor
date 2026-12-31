@@ -45,7 +45,7 @@ pub fn parse_hotkey(input: &str) -> Result<ParsedHotkey, String> {
             "ctrl" | "control" => Some((MOD_CONTROL, "Ctrl")),
             "alt" => Some((MOD_ALT, "Alt")),
             "shift" => Some((MOD_SHIFT, "Shift")),
-            "win" | "meta" | "super" => Some((MOD_WIN, "Win")),
+            "win" | "windows" | "meta" | "super" => Some((MOD_WIN, "Win")),
             _ => None,
         };
         if let Some((flag, _)) = modifier {
@@ -107,13 +107,30 @@ fn parse_key(token: &str) -> Option<(u32, String)> {
         };
         return Some((vk, upper));
     }
-    if let Some(rest) = upper.strip_prefix('F')
+    // Named keys are matched with spaces, underscores and hyphens
+    // removed, so `Page Down`, `page-down` and `PageDown` are one
+    // key. The single-character punctuation forms above stay
+    // first: `-` alone is the minus key, not a separator.
+    let name: String = upper
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .collect();
+    if let Some(rest) = name.strip_prefix('F')
         && let Ok(n) = rest.parse::<u32>()
         && (1..=24).contains(&n)
     {
-        return Some((0x70 + n - 1, upper)); // VK_F1..=VK_F24
+        return Some((0x70 + n - 1, name)); // VK_F1..=VK_F24
     }
-    let (vk, label) = match upper.as_str() {
+    // Numpad digits: `Numpad0`..=`Numpad9`, also spelled `Num0`..
+    for prefix in ["NUMPAD", "NUM"] {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && rest.len() == 1
+            && let Some(digit) = rest.chars().next().and_then(|c| c.to_digit(10))
+        {
+            return Some((0x60 + digit, format!("Numpad{digit}"))); // VK_NUMPAD0..=9
+        }
+    }
+    let (vk, label) = match name.as_str() {
         "SPACE" => (0x20, "Space"),
         "TAB" => (0x09, "Tab"),
         "ENTER" | "RETURN" => (0x0D, "Enter"),
@@ -129,6 +146,34 @@ fn parse_key(token: &str) -> Option<(u32, String)> {
         "RIGHT" => (0x27, "Right"),
         "DOWN" => (0x28, "Down"),
         "BACKTICK" | "GRAVE" => (0xC0, "`"),
+        // Keys with no single-character spelling in a `+`-joined
+        // combination — above all `Plus` itself, which cannot be
+        // typed as `Ctrl+Alt++` — plus the editing/lock keys a
+        // user names in words. These used to be rejected as
+        // unknown, so e.g. `Ctrl+Alt+Backspace` in Settings left
+        // the hotkey invalid with no hint which part was wrong.
+        "BACKSPACE" => (0x08, "Backspace"),
+        "PAUSE" => (0x13, "Pause"),
+        "CAPSLOCK" | "CAPITAL" => (0x14, "CapsLock"),
+        "PRINTSCREEN" | "PRTSC" | "SNAPSHOT" => (0x2C, "PrintScreen"),
+        "MENU" | "APPS" => (0x5D, "Menu"),
+        "NUMLOCK" => (0x90, "NumLock"),
+        "SCROLLLOCK" | "SCROLL" => (0x91, "ScrollLock"),
+        "PLUS" => (0xBB, "Plus"),             // VK_OEM_PLUS
+        "MINUS" => (0xBD, "Minus"),           // VK_OEM_MINUS
+        "COMMA" => (0xBC, "Comma"),           // VK_OEM_COMMA
+        "PERIOD" | "DOT" => (0xBE, "Period"), // VK_OEM_PERIOD
+        "SEMICOLON" => (0xBA, "Semicolon"),   // VK_OEM_1
+        "SLASH" => (0xBF, "Slash"),           // VK_OEM_2
+        "LEFTBRACKET" | "OPENBRACKET" => (0xDB, "LeftBracket"), // VK_OEM_4
+        "BACKSLASH" => (0xDC, "Backslash"),   // VK_OEM_5
+        "RIGHTBRACKET" | "CLOSEBRACKET" => (0xDD, "RightBracket"), // VK_OEM_6
+        "APOSTROPHE" | "QUOTE" => (0xDE, "Apostrophe"), // VK_OEM_7
+        "NUMPADMULTIPLY" | "MULTIPLY" => (0x6A, "NumpadMultiply"),
+        "NUMPADADD" | "NUMPADPLUS" => (0x6B, "NumpadAdd"),
+        "NUMPADSUBTRACT" | "NUMPADMINUS" => (0x6D, "NumpadSubtract"),
+        "NUMPADDECIMAL" | "DECIMAL" => (0x6E, "NumpadDecimal"),
+        "NUMPADDIVIDE" | "DIVIDE" => (0x6F, "NumpadDivide"),
         _ => return None,
     };
     Some((vk, label.into()))
@@ -253,6 +298,37 @@ mod tests {
         let parsed = parse_hotkey("win+`").unwrap();
         assert_eq!(parsed.label, "Win+`");
         assert_eq!(parsed.spec.vk, 0xC0);
+    }
+
+    #[test]
+    fn parses_named_keys() {
+        // Keys named in words: `Plus` cannot be typed in a
+        // `+`-joined combination at all, and Backspace / CapsLock /
+        // PrintScreen / numpad keys have no punctuation spelling.
+        for (input, vk, label) in [
+            ("Ctrl+Alt+Backspace", 0x08, "Ctrl+Alt+Backspace"),
+            ("Ctrl+Alt+Plus", 0xBB, "Ctrl+Alt+Plus"),
+            ("Ctrl+Minus", 0xBD, "Ctrl+Minus"),
+            ("Alt+PrintScreen", 0x2C, "Alt+PrintScreen"),
+            ("Ctrl+CapsLock", 0x14, "Ctrl+CapsLock"),
+            ("Ctrl+Numpad0", 0x60, "Ctrl+Numpad0"),
+            ("Ctrl+Num9", 0x69, "Ctrl+Numpad9"),
+            ("Ctrl+NumpadAdd", 0x6B, "Ctrl+NumpadAdd"),
+            // Spaced / hyphenated spellings are the same key, and
+            // `Windows` names the Win modifier.
+            ("Ctrl+Page Down", 0x22, "Ctrl+PageDown"),
+            ("ctrl+page-down", 0x22, "Ctrl+PageDown"),
+            ("Windows+Alt+M", b'M' as u32, "Alt+Win+M"),
+            // The punctuation form still wins for `-` itself.
+            ("Ctrl+-", 0xBD, "Ctrl+-"),
+        ] {
+            let parsed = parse_hotkey(input).unwrap();
+            assert_eq!(parsed.spec.vk, vk, "{input}");
+            assert_eq!(parsed.label, label, "{input}");
+        }
+        // A separator-only token is still not a key.
+        assert!(parse_hotkey("Ctrl+--").is_err());
+        assert!(parse_hotkey("Ctrl+Numpad").is_err());
     }
 
     #[test]

@@ -133,7 +133,7 @@ Secrets (API keys) are user-supplied `inputs` of type `secret`/`password`, maske
 
 ## Configuration and persistence
 
-- User configuration (panel position, refresh interval, theme, language, thresholds, non-secret plugin inputs) lives in the user config directory. Writes are atomic (write-temp-then-rename). The web token and credential-like plugin inputs are stripped before writing.
+- User configuration (panel position, refresh interval, theme, language, thresholds, non-secret plugin inputs) lives in the user config directory. Writes are atomic (write-temp-then-rename). A generated web token and credential-like plugin inputs are stripped before writing; a `web_token` the user set in `settings.json` themselves is kept, so it stays stable across restarts.
 - No registry writes except the opt-in "start with Windows" entry.
 - Plugin response caches, if any, are disposable and excluded from version
   control (see `.gitignore`).

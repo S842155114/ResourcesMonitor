@@ -2,13 +2,37 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayMode {
     Panel,
     Horizontal,
     Taskbar,
     Dashboard,
+}
+impl<'de> Deserialize<'de> for DisplayMode {
+    /// Forgiving about case and padding: the UI labels the modes
+    /// "Panel"/"Dashboard", so a hand-edited `"Dashboard"` (or
+    /// `" taskbar "`) in settings.json names a real mode, but the
+    /// derived snake_case parse rejected it and `parse_settings`
+    /// silently kept the Panel default. An unrecognised name is
+    /// still an error, so a newer build's mode degrades to the
+    /// default alone instead of guessing.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        match text.trim().to_ascii_lowercase().as_str() {
+            "panel" => Ok(Self::Panel),
+            "horizontal" => Ok(Self::Horizontal),
+            "taskbar" => Ok(Self::Taskbar),
+            "dashboard" => Ok(Self::Dashboard),
+            _ => Err(serde::de::Error::custom(format!(
+                "unknown display mode {text:?}"
+            ))),
+        }
+    }
 }
 impl DisplayMode {
     pub fn label(self) -> &'static str {
@@ -121,6 +145,28 @@ pub struct AlertRule {
 fn default_rule_operator() -> String {
     ">=".into()
 }
+/// The supported alert-rule operator a hand-edited spelling names,
+/// or `None` when it names none of them. Covers the reversed
+/// `=>`/`=<`, the mathematical `≥`/`≤`, full-width `＞`/`＜` from a
+/// CJK IME, and the `gt`/`gte`/`ge`/`lt`/`lte`/`le` word forms —
+/// all unambiguous. `==`/`!=` are deliberately not mapped: the
+/// engine has no equality comparison, and guessing `>=` for them
+/// is the silent inversion this replaces.
+fn canonical_rule_operator(operator: &str) -> Option<&'static str> {
+    match operator.trim() {
+        ">" | "＞" => Some(">"),
+        ">=" | "=>" | "≥" => Some(">="),
+        "<" | "＜" => Some("<"),
+        "<=" | "=<" | "≤" => Some("<="),
+        word => match word.to_ascii_lowercase().as_str() {
+            "gt" => Some(">"),
+            "gte" | "ge" => Some(">="),
+            "lt" => Some("<"),
+            "lte" | "le" => Some("<="),
+            _ => None,
+        },
+    }
+}
 fn default_rule_threshold() -> f64 {
     90.0
 }
@@ -181,6 +227,11 @@ pub struct Settings {
     pub preferred_network: String,
     pub preferred_disk: String,
     pub preferred_gpu: String,
+    /// Retained for settings-file compatibility only. Interface
+    /// counters cannot split SMB (port 445) bytes out of an
+    /// adapter total, so nothing reads this; the Settings checkbox
+    /// that claimed otherwise (default on) was removed rather than
+    /// keep promising an exclusion the totals never made.
     pub ignore_smb_traffic: bool,
     pub memory_display_percent: bool,
     pub fps_enabled: bool,
@@ -190,6 +241,15 @@ pub struct Settings {
     pub web_bind: String,
     pub web_port: u16,
     pub web_token: String,
+    /// Whether `web_token` was generated for this session (by
+    /// `ensure_web_token`) rather than supplied by the user in
+    /// settings.json. A generated token is session-only and `save`
+    /// strips it; a user-supplied one is kept, so filling in
+    /// `web_token` in the file gives a stable token for bookmarks
+    /// and Prometheus scrape configs. Never serialized — a token
+    /// read back from the file is by definition user-supplied.
+    #[serde(skip)]
+    pub web_token_generated: bool,
     pub alert_temp_enabled: bool,
     pub alert_temp_threshold: f32,
     pub thresholds: Thresholds,
@@ -252,6 +312,7 @@ impl Default for Settings {
             web_bind: "127.0.0.1".into(),
             web_port: 8765,
             web_token: String::new(),
+            web_token_generated: false,
             alert_temp_enabled: true,
             alert_temp_threshold: 85.0,
             thresholds: Thresholds::default(),
@@ -279,6 +340,61 @@ impl Default for Settings {
             recorded_max_fps: 144.0,
         }
     }
+}
+/// Builtin metric keys readings are matched by, all lowercase.
+/// `mem.used` is readable (alert rules, formatting) without being a
+/// default panel metric, so it is listed here but not in
+/// `default_metrics`.
+const BUILTIN_METRIC_KEYS: &[&str] = &[
+    "cpu.load",
+    "cpu.temp",
+    "cpu.clock",
+    "cpu.power",
+    "cpu.fan",
+    "cpu.pump",
+    "gpu.load",
+    "gpu.temp",
+    "gpu.vram",
+    "gpu.clock",
+    "gpu.power",
+    "gpu.fan",
+    "mem.load",
+    "mem.used",
+    "mem.committed",
+    "disk.read",
+    "disk.write",
+    "disk.temp",
+    "disk.activity",
+    "disk.queue",
+    "net.down",
+    "net.up",
+    "battery.percent",
+    "battery.power",
+    "battery.health",
+    "battery.cycles",
+    "battery.voltage",
+    "battery.current",
+    "fps",
+    "mobo.temp",
+    "case.fan",
+    "sys.processes",
+    "sys.threads",
+    "sys.handles",
+];
+/// The builtin metric key a hand-edited spelling names, ignoring
+/// case, or `None` for anything else. The UI labels these metrics
+/// "CPU Load"/"FPS", so `CPU.Load` or `FPS` in settings.json is a
+/// natural hand edit — but readings match the key exactly, so such
+/// a rule silently never fired and such a metric entry rendered
+/// unavailable forever (with the real default re-added beside it).
+/// Plugin metric identities (`plugin.<id>.<key>`) are deliberately
+/// not folded: plugin ids are case-sensitive, and guessing which
+/// plugin a differently-cased identity meant could retarget a rule.
+fn canonical_builtin_metric_key(key: &str) -> Option<&'static str> {
+    BUILTIN_METRIC_KEYS
+        .iter()
+        .copied()
+        .find(|known| known.eq_ignore_ascii_case(key.trim()))
 }
 pub fn default_metrics() -> Vec<MetricConfig> {
     vec![
@@ -345,16 +461,24 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        // Secrets are session-only: never write the web token or
-        // credential plugin inputs to settings.json. They remain in
-        // memory for this run and must be re-entered / regenerated
-        // after restart. Declared secret inputs are stripped by
+        // Secrets are session-only: never write a generated web
+        // token or credential plugin inputs to settings.json. They
+        // remain in memory for this run and must be re-entered /
+        // regenerated after restart. A web token the user supplied
+        // in settings.json is the exception: they put it in the
+        // file on purpose (a stable token for bookmarks/Prometheus),
+        // and stripping it here silently replaced it with a random
+        // one at startup — the startup save in `main` cleared the
+        // file before the app re-read it, so a hand-set token never
+        // took effect at all. Declared secret inputs are stripped by
         // (plugin, key) pair — the previous name-only heuristic let a
         // secret input named e.g. `key`, `bearer` or `cookie` through
         // to disk in plain text, breaking the plugin guide's promise;
         // the heuristic stays as a backstop for orphaned values.
         let mut disk = self.clone();
-        disk.web_token.clear();
+        if disk.web_token_generated {
+            disk.web_token.clear();
+        }
         for (plugin_id, inputs) in disk.plugin_inputs.iter_mut() {
             inputs.retain(|key, _| {
                 !is_sensitive_input_key(key)
@@ -372,6 +496,24 @@ impl Settings {
         // and the pack file name all agree (see
         // `i18n::normalize_language`).
         self.language = crate::i18n::normalize_language(&self.language);
+        // The accent override is only settable from the colour
+        // picker or by hand-editing settings.json. A hand-edited
+        // bare hex value (`ff8800`, no '#') or one padded with
+        // spaces used to be silently ignored — the apply sites
+        // required a leading '#' even though `parse_color` does
+        // not. Canonicalize a valid value to trimmed `#hex`; an
+        // invalid one is left as written (the apply sites check
+        // validity and keep the theme accent rather than parsing
+        // it to white), so the typo stays visible to fix or clear
+        // with the picker's × button.
+        let accent = self.accent_color.trim();
+        if crate::theme::valid_color(accent) {
+            self.accent_color = if accent.starts_with('#') {
+                accent.to_string()
+            } else {
+                format!("#{accent}")
+            };
+        }
         self.refresh_ms = self.refresh_ms.clamp(200, 5000);
         self.hidden_refresh_ms = self.hidden_refresh_ms.clamp(1000, 60_000);
         // `f32::clamp` passes NaN through, and serde_json writes a
@@ -441,8 +583,26 @@ impl Settings {
             // from a hand edit would make a rule silently never
             // match instead of watching what it names.
             rule.id = rule.id.trim().to_string();
-            rule.metric = rule.metric.trim().to_string();
-            rule.operator = rule.operator.trim().to_string();
+            // A builtin metric named with UI-label casing
+            // (`CPU.Load`, `FPS`) canonicalizes to the key
+            // readings match; anything else (plugin identities,
+            // unknown keys) stays as written and visible.
+            rule.metric = match canonical_builtin_metric_key(&rule.metric) {
+                Some(key) => key.to_string(),
+                None => rule.metric.trim().to_string(),
+            };
+            // The engine used to treat any operator it did not
+            // recognise as `>=`: a hand-edited `=<`, `≤` or `==`
+            // silently inverted or replaced the comparison the user
+            // wrote. Canonicalize the unambiguous spellings of the
+            // four supported operators and disable the rule on
+            // anything else, keeping the original text visible in
+            // Settings, where the operator picker can now repair it
+            // without hand-editing settings.json.
+            match canonical_rule_operator(&rule.operator) {
+                Some(operator) => rule.operator = operator.to_string(),
+                None => rule.enabled = false,
+            }
             if rule.id.is_empty() || rule.metric.is_empty() {
                 // A rule that lost its identity to a truncated or
                 // hand-edited file cannot be evaluated or tracked;
@@ -478,7 +638,14 @@ impl Settings {
         // occurrence with its customized label/visibility/order.
         let mut seen_metric_keys = BTreeSet::new();
         self.metrics.retain_mut(|m| {
-            m.key = m.key.trim().to_string();
+            // Same casing canonicalization as rule metrics, before
+            // the dedupe: `CPU.Load` beside `cpu.load` is one
+            // metric (first occurrence wins), not an unavailable
+            // tile plus the re-added default.
+            m.key = match canonical_builtin_metric_key(&m.key) {
+                Some(key) => key.to_string(),
+                None => m.key.trim().to_string(),
+            };
             !m.key.is_empty() && seen_metric_keys.insert(m.key.clone())
         });
         if self.metrics.is_empty() {
@@ -507,6 +674,81 @@ impl Settings {
         self.recorded_max_gpu_power_w =
             sane_maximum(self.recorded_max_gpu_power_w, 250.0, MAX_GPU_POWER_W);
         self.recorded_max_fps = sane_maximum(self.recorded_max_fps, 144.0, MAX_FPS);
+        // Aliases match process names case-insensitively with an
+        // optional `.exe` (see `process_alias`), so two entries
+        // that differ only in case or suffix would fight over the
+        // same processes with the winner decided by map order.
+        // Keep the first, and drop entries that lost their key or
+        // alias to a hand edit — an empty alias would blank the
+        // process name in the list.
+        let mut seen_alias_keys = BTreeSet::new();
+        self.group_aliases.retain(|key, alias| {
+            let normalized = alias_key(key);
+            !normalized.is_empty() && !alias.trim().is_empty() && seen_alias_keys.insert(normalized)
+        });
+        for (key, alias) in std::mem::take(&mut self.group_aliases) {
+            self.group_aliases
+                .insert(key.trim().to_string(), alias.trim().to_string());
+        }
+    }
+    /// Display alias for a process name, if the user set one.
+    ///
+    /// `group_aliases` was loaded and saved but never read, so an
+    /// alias typed into settings.json changed nothing anywhere.
+    /// Matching ignores case and a trailing `.exe` on either
+    /// side: Windows reports `chrome.exe`, Linux `chrome`, and
+    /// the user should not have to spell both.
+    pub fn process_alias(&self, process_name: &str) -> Option<&str> {
+        let wanted = alias_key(process_name);
+        if wanted.is_empty() {
+            return None;
+        }
+        self.group_aliases
+            .iter()
+            .find(|(key, alias)| alias_key(key) == wanted && !alias.trim().is_empty())
+            .map(|(_, alias)| alias.trim())
+    }
+    /// Insert or replace the alias for a process name, removing
+    /// any existing entry that matches it under `process_alias`
+    /// rules so the settings editor cannot create the duplicates
+    /// `normalize` would drop on the next load. Returns false
+    /// when the name or alias is blank.
+    pub fn set_process_alias(&mut self, process_name: &str, alias: &str) -> bool {
+        let wanted = alias_key(process_name);
+        let alias = alias.trim();
+        if wanted.is_empty() || alias.is_empty() {
+            return false;
+        }
+        self.group_aliases.retain(|key, _| alias_key(key) != wanted);
+        self.group_aliases
+            .insert(process_name.trim().to_string(), alias.to_string());
+        true
+    }
+    /// Append a new alert rule with an id no existing rule uses.
+    /// Rules could previously only be added by hand-editing
+    /// settings.json, where reusing an id (the obvious copy-paste)
+    /// made `normalize` silently drop one of the two rules. The
+    /// defaults mirror a new rule's serde defaults; the caller
+    /// supplies the localized display name.
+    pub fn add_alert_rule(&mut self, name: &str) {
+        let mut n = 1;
+        let id = loop {
+            let candidate = format!("rule-{n}");
+            if !self.alert_rules.iter().any(|rule| rule.id == candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.alert_rules.push(AlertRule {
+            id,
+            name: name.to_string(),
+            metric: "cpu.load".into(),
+            operator: ">=".into(),
+            threshold: default_rule_threshold(),
+            duration_secs: default_rule_duration_secs(),
+            cooldown_secs: default_rule_cooldown_secs(),
+            enabled: true,
+        });
     }
     /// Fold one sample's CPU/GPU power and FPS into the recorded
     /// maxima that scale their bars. Returns true when a maximum grew.
@@ -561,7 +803,10 @@ impl Settings {
             self.refresh_ms.max(self.hidden_refresh_ms)
         }
     }
-    /// Return the session web token, generating one if none is set.
+    /// Return the web token, generating a session one if none (or
+    /// only a too-short one) is set. A user-supplied token of at
+    /// least 16 characters from settings.json is kept as-is and
+    /// persisted by `save`; a generated one never is.
     ///
     /// Generated tokens are 256 bits from the operating system's
     /// CSPRNG. The previous scheme hashed the PID, start time and port
@@ -581,6 +826,10 @@ impl Settings {
                 token.push_str(&format!("{byte:02x}"));
             }
             self.web_token = token;
+            // Session-only: `save` strips a generated token, while
+            // a user-supplied one (the branch not taken) is kept in
+            // settings.json across restarts.
+            self.web_token_generated = true;
         }
         Ok(self.web_token.clone())
     }
@@ -605,6 +854,15 @@ fn sane_clamp(value: f32, default: f32, lo: f32, hi: f32) -> f32 {
 /// Repair one warn/crit threshold pair: non-finite sides fall back to
 /// their defaults, both sides clamp to `lo..=hi`, and an inverted
 /// pair is swapped so warn is always reachable below crit.
+/// Canonical form for alias matching: trimmed, lowercased, and
+/// without a trailing `.exe`.
+fn alias_key(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .map(str::to_string)
+        .unwrap_or(lower)
+}
 fn normalize_pair(warn: &mut f64, crit: &mut f64, defaults: (f64, f64), lo: f64, hi: f64) {
     if !warn.is_finite() {
         *warn = defaults.0;
@@ -833,6 +1091,30 @@ mod tests {
         assert!(s.ensure_web_token().unwrap().len() >= 16);
     }
     #[test]
+    fn mode_accepts_ui_label_spelling() {
+        // The UI labels modes "Panel"/"Dashboard"; a hand-edited
+        // settings.json using that spelling (or padding) used to
+        // fail the snake_case parse and silently keep Panel.
+        for (text, mode) in [
+            ("dashboard", DisplayMode::Dashboard),
+            ("Dashboard", DisplayMode::Dashboard),
+            (" TASKBAR ", DisplayMode::Taskbar),
+            ("Horizontal", DisplayMode::Horizontal),
+            ("panel", DisplayMode::Panel),
+        ] {
+            let settings = parse_settings(&format!(r#"{{"mode": "{text}"}}"#)).unwrap();
+            assert_eq!(settings.mode, mode, "{text:?}");
+        }
+        // Serialized form stays snake_case, and an unknown mode
+        // still degrades to the default alone.
+        assert_eq!(
+            serde_json::to_string(&DisplayMode::Dashboard).unwrap(),
+            "\"dashboard\""
+        );
+        let settings = parse_settings(r#"{"mode": "diagonal"}"#).unwrap();
+        assert_eq!(settings.mode, DisplayMode::Panel);
+    }
+    #[test]
     fn web_token_is_os_random_and_stable_within_session() {
         let mut a = Settings::default();
         let token_a = a.ensure_web_token().unwrap();
@@ -999,6 +1281,124 @@ mod tests {
     }
 
     #[test]
+    fn normalize_canonicalizes_builtin_metric_key_casing() {
+        // Readings match metric keys exactly and every builtin key
+        // is lowercase, while the UI labels them "CPU Load"/"FPS":
+        // a hand-edited `CPU.Load` rule silently never fired, and a
+        // `CPU.Load` metric entry rendered unavailable with the real
+        // default re-added beside it. Builtin spellings canonicalize
+        // (before the dedupe, so the two casings are one metric);
+        // plugin identities and unknown keys stay as written.
+        let text = r#"{
+            "metrics": [
+                {"key": "CPU.Load", "label": "Mine", "visible_panel": false},
+                {"key": "cpu.load", "label": "Copy"},
+                {"key": "plugin.Weather.Temp", "label": "Plugin"}
+            ],
+            "alert_rules": [
+                {"id": "hot", "metric": " CPU.Temp ", "threshold": 85.0},
+                {"id": "frames", "metric": "FPS", "threshold": 30.0},
+                {"id": "plug", "metric": "plugin.Weather.Temp", "threshold": 30.0},
+                {"id": "unknown", "metric": "cpu.bogus", "threshold": 1.0}
+            ]
+        }"#;
+        let mut settings: Settings = serde_json::from_str(text).unwrap();
+        settings.normalize();
+        let cpu: Vec<_> = settings
+            .metrics
+            .iter()
+            .filter(|m| m.key.eq_ignore_ascii_case("cpu.load"))
+            .collect();
+        assert_eq!(cpu.len(), 1);
+        assert_eq!(cpu[0].key, "cpu.load");
+        assert_eq!(cpu[0].label, "Mine");
+        assert!(!cpu[0].visible_panel);
+        assert!(
+            settings
+                .metrics
+                .iter()
+                .any(|m| m.key == "plugin.Weather.Temp")
+        );
+        let metrics: Vec<&str> = settings
+            .alert_rules
+            .iter()
+            .map(|r| r.metric.as_str())
+            .collect();
+        assert_eq!(
+            metrics,
+            vec!["cpu.temp", "fps", "plugin.Weather.Temp", "cpu.bogus"]
+        );
+        // Every default panel metric must be in the canonical list,
+        // or a future default would silently lose the folding.
+        for metric in default_metrics() {
+            assert_eq!(
+                canonical_builtin_metric_key(&metric.key),
+                Some(metric.key.as_str()),
+                "{}",
+                metric.key
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_canonicalizes_a_valid_accent_override() {
+        // A hand-edited bare or padded hex accent used to be
+        // silently ignored (apply sites required a leading '#');
+        // a valid value canonicalizes to trimmed `#hex`, an
+        // invalid one stays as written so the typo is visible
+        // (apply sites keep the theme accent for it).
+        for (input, expected) in [
+            ("ff8800", "#ff8800"),
+            ("  #FF8800  ", "#FF8800"),
+            ("f80", "#f80"),
+            ("#11223344", "#11223344"),
+            ("", ""),
+            ("not-a-color", "not-a-color"),
+            ("#12345", "#12345"),
+        ] {
+            let mut settings = Settings {
+                accent_color: input.into(),
+                ..Settings::default()
+            };
+            settings.normalize();
+            assert_eq!(settings.accent_color, expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_canonicalizes_rule_operators_and_disables_unknown_ones() {
+        // The operator is only editable in settings.json, and the
+        // engine used to treat anything unrecognised as `>=`, so a
+        // hand-edited `=<`/`≤`/`==` silently inverted or replaced
+        // the comparison. Unambiguous spellings canonicalize;
+        // anything else disables the rule with its original text
+        // kept visible instead of guessing.
+        let text = r#"{
+            "alert_rules": [
+                {"id": "a", "metric": "cpu.load", "operator": "=<", "threshold": 10.0},
+                {"id": "b", "metric": "cpu.load", "operator": " ≥ ", "threshold": 10.0},
+                {"id": "c", "metric": "cpu.load", "operator": "LT", "threshold": 10.0},
+                {"id": "d", "metric": "cpu.load", "operator": "==", "threshold": 10.0},
+                {"id": "e", "metric": "cpu.load", "operator": "", "threshold": 10.0},
+                {"id": "f", "metric": "cpu.load", "operator": "below", "threshold": 10.0}
+            ]
+        }"#;
+        let mut settings: Settings = serde_json::from_str(text).unwrap();
+        settings.normalize();
+        let by_id = |id: &str| settings.alert_rules.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(by_id("a").operator, "<=");
+        assert!(by_id("a").enabled);
+        assert_eq!(by_id("b").operator, ">=");
+        assert!(by_id("b").enabled);
+        assert_eq!(by_id("c").operator, "<");
+        assert!(by_id("c").enabled);
+        for id in ["d", "e", "f"] {
+            assert!(!by_id(id).enabled, "rule {id} must be disabled");
+        }
+        assert_eq!(by_id("d").operator, "==");
+    }
+
+    #[test]
     fn malformed_fields_degrade_individually() {
         // One field with the wrong type (hand edit, merge, a newer
         // build's enum variant) used to fail the whole-document
@@ -1137,6 +1537,9 @@ mod tests {
     fn save_strips_secrets() {
         let mut s = Settings {
             web_token: "do-not-persist-this-token".into(),
+            // A generated session token is stripped; a user-supplied
+            // one is kept (see the next test).
+            web_token_generated: true,
             ..Default::default()
         };
         s.plugin_inputs.insert(
@@ -1174,6 +1577,102 @@ mod tests {
         // The declared-secret registry itself is never serialized.
         assert!(!text.contains("secret_plugin_inputs"));
         assert_eq!(s.web_token, "do-not-persist-this-token");
+    }
+    #[test]
+    fn user_supplied_web_token_survives_save_and_reload() {
+        // Filling in `web_token` in settings.json used to do
+        // nothing: `save` stripped every token, and the startup
+        // save in `main` cleared the file before the app re-read
+        // it, so the hand-set token was silently replaced by a
+        // random session one and bookmarks/Prometheus configs
+        // naming it only ever got 401s.
+        let dir = std::env::temp_dir().join(format!(
+            "resources-monitor-user-token-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"web_enabled": true, "web_token": "my-stable-token-0123456789"}"#,
+        )
+        .unwrap();
+        let mut loaded = Settings::load(&path);
+        assert_eq!(loaded.web_token, "my-stable-token-0123456789");
+        assert_eq!(
+            loaded.ensure_web_token().unwrap(),
+            "my-stable-token-0123456789"
+        );
+        // The startup save (and every later one) keeps it.
+        loaded.save(&path).unwrap();
+        let reloaded = Settings::load(&path);
+        assert_eq!(reloaded.web_token, "my-stable-token-0123456789");
+        // A generated token, by contrast, never reaches the file.
+        let mut generated = Settings::default();
+        let session_token = generated.ensure_web_token().unwrap();
+        generated.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&session_token));
+        assert_eq!(Settings::load(&path).web_token, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn process_alias_matches_case_and_exe_suffix() {
+        let mut s = Settings::default();
+        s.group_aliases.insert("chrome".into(), "Browser".into());
+        assert_eq!(s.process_alias("chrome"), Some("Browser"));
+        assert_eq!(s.process_alias("Chrome.exe"), Some("Browser"));
+        assert_eq!(s.process_alias(" CHROME.EXE "), Some("Browser"));
+        assert_eq!(s.process_alias("firefox"), None);
+        assert_eq!(s.process_alias(""), None);
+        // An alias typed with the suffix matches the bare name too.
+        s.group_aliases.insert("Code.exe".into(), "Editor".into());
+        assert_eq!(s.process_alias("code"), Some("Editor"));
+    }
+    #[test]
+    fn process_alias_normalize_dedupes_and_drops_blanks() {
+        let mut s = Settings::default();
+        s.group_aliases.insert("Chrome".into(), " One ".into());
+        s.group_aliases.insert("chrome.exe".into(), "Two".into());
+        s.group_aliases.insert("  ".into(), "Blank key".into());
+        s.group_aliases.insert("firefox".into(), "  ".into());
+        s.normalize();
+        assert_eq!(s.group_aliases.len(), 1);
+        assert_eq!(s.process_alias("chrome"), Some("One"));
+    }
+    #[test]
+    fn set_process_alias_replaces_matching_entry() {
+        let mut s = Settings::default();
+        assert!(s.set_process_alias("chrome", "Browser"));
+        assert!(s.set_process_alias("Chrome.exe", "浏览器"));
+        assert_eq!(s.group_aliases.len(), 1);
+        assert_eq!(s.process_alias("chrome"), Some("浏览器"));
+        assert!(!s.set_process_alias("  ", "x"));
+        assert!(!s.set_process_alias("firefox", "  "));
+        assert_eq!(s.group_aliases.len(), 1);
+    }
+    #[test]
+    fn add_alert_rule_never_reuses_an_existing_id() {
+        let mut s = Settings::default();
+        // A hand-edited rule already holding the first candidate id
+        // must not make the new rule a duplicate normalize drops.
+        s.alert_rules[0].id = "rule-1".into();
+        s.add_alert_rule("New alert rule");
+        s.add_alert_rule("Another");
+        let ids: Vec<&str> = s.alert_rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["rule-1", "mem-high", "rule-2", "rule-3"]);
+        let added = s.alert_rules.last().unwrap();
+        assert_eq!(added.name, "Another");
+        assert_eq!(added.metric, "cpu.load");
+        assert_eq!(added.operator, ">=");
+        assert!(added.enabled);
+        // Deleting a rule frees its id for reuse without collision.
+        s.alert_rules.retain(|r| r.id != "rule-2");
+        s.add_alert_rule("Reused");
+        assert_eq!(s.alert_rules.last().unwrap().id, "rule-2");
+        s.normalize();
+        assert_eq!(s.alert_rules.len(), 4);
     }
     #[test]
     fn recorded_maxima_grow_to_observed_hardware() {

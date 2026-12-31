@@ -76,6 +76,20 @@ pub struct WebServer {
     stop: Arc<std::sync::atomic::AtomicBool>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
     pub address: String,
+    /// The bind/port actually being served (bind normalized), so
+    /// the settings page can tell when an edit has left the
+    /// running server on the old endpoint.
+    bind: String,
+    port: u16,
+}
+
+/// The bind as the listener sees it: trimmed, with the brackets a
+/// user may type around an IPv6 address removed.
+fn normalize_bind(bind: &str) -> &str {
+    let bind = bind.trim();
+    bind.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(bind)
 }
 /// The URL shown in the status line and handed to the browser.
 ///
@@ -89,12 +103,26 @@ pub struct WebServer {
 /// percent-decoded by [`query_token`] on the way back in, so the
 /// round trip is exact. A bind already typed with brackets
 /// (`[::1]`) is accepted and not double-bracketed.
+///
+/// A wildcard bind (`0.0.0.0` / `::`, the LAN-exposure choice) is
+/// not a destination: `http://[::]:8765/…` cannot be opened at
+/// all, and `http://0.0.0.0:8765/…` only works where the browser
+/// happens to treat it as loopback. The displayed/opened link
+/// therefore names the loopback address of the same family,
+/// which the wildcard listener always serves; reaching it from
+/// another device still means substituting this machine's LAN
+/// address, exactly as with any bind.
 fn web_address(bind: &str, port: u16, token: &str) -> String {
-    let host = bind.trim();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
+    let host = match normalize_bind(bind).parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_unspecified() => {
+            if ip.is_ipv6() {
+                "::1"
+            } else {
+                "127.0.0.1"
+            }
+        }
+        _ => normalize_bind(bind),
+    };
     let authority = if host.contains(':') {
         format!("[{host}]")
     } else {
@@ -116,11 +144,7 @@ impl WebServer {
     pub fn start(bind: &str, port: u16, token: String, shared: Shared) -> Result<Self, String> {
         // Accept a bracketed IPv6 bind as typed for the URL; the
         // listener wants the bare address.
-        let bind = bind.trim();
-        let bind = bind
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(bind);
+        let bind = normalize_bind(bind);
         let listener = TcpListener::bind((bind, port)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let address = web_address(bind, port, &token);
@@ -158,7 +182,28 @@ impl WebServer {
             stop,
             accept_thread: Some(accept_thread),
             address,
+            bind: bind.to_string(),
+            port,
         })
+    }
+    /// Whether this server is already serving the given endpoint.
+    /// The bind is compared normalized, so re-typing the same
+    /// address with brackets or stray spaces is not a change.
+    pub fn serves(&self, bind: &str, port: u16) -> bool {
+        self.bind == normalize_bind(bind) && self.port == port
+    }
+    /// The bind the listener actually holds, normalized. The
+    /// status line names it when it is a wildcard: `address`
+    /// points at loopback then (see [`web_address`]), and the
+    /// status must not read as loopback-only while the server
+    /// is reachable from the LAN.
+    pub fn bind(&self) -> &str {
+        &self.bind
+    }
+    pub fn is_wildcard_bind(&self) -> bool {
+        self.bind
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified())
     }
 }
 impl Drop for WebServer {
@@ -547,10 +592,31 @@ pub fn prometheus(snapshot: Option<&Snapshot>) -> String {
     );
     out
 }
+/// The token as a JavaScript string literal safe to embed in the
+/// index page's `<script>` block.
+///
+/// Rust's `{:?}` (the old interpolation) escapes quotes and
+/// backslashes, but not `<`: a user-chosen token containing
+/// `</script>` terminated the script element early, so the page
+/// loaded with a truncated script and never fetched — the same
+/// class of breakage as the unencoded `&`/`#` tokens in the URL.
+/// JSON string syntax is valid JavaScript here; additionally
+/// escaping `<`, `>` and `&` as `\uXXXX` keeps the literal from
+/// ever closing the script element (or opening an HTML comment),
+/// and the JS engine decodes them back to the exact token.
+fn js_string_literal(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "\"\"".into())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 fn index_html(token: &str) -> String {
+    let token = js_string_literal(token);
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ResourcesMonitor</title><style>body{{font-family:system-ui;background:#0f172a;color:#e5e7eb;margin:24px}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}}.card{{background:#1e293b;border-radius:14px;padding:16px}}.v{{font-size:32px;font-weight:700}}small{{color:#94a3b8}}</style></head><body><h1>ResourcesMonitor</h1><p id="host"></p><div class="grid" id="grid"></div><script>
-const token={token:?};const grid=document.getElementById('grid');
+const token={token};const grid=document.getElementById('grid');
 function card(label,value,unit){{const d=document.createElement('div');d.className='card';const s=document.createElement('small');s.textContent=label;const v=document.createElement('div');v.className='v';v.textContent=value==null?'—':value;const u=document.createElement('small');u.textContent=unit||'';d.append(s,v,u);return d}}
 async function tick(){{try{{const r=await fetch('/api/snapshot?token='+encodeURIComponent(token));const s=await r.json();document.getElementById('host').textContent=s.hostname+' · '+s.os_name;grid.replaceChildren(card('CPU',s.cpu.usage_percent.toFixed(1),'%'),card('Memory',(100*s.memory.used_bytes/s.memory.total_bytes).toFixed(1),'%'),card('GPU',s.gpus[0]?.usage_percent?.toFixed(1),'%'),card('FPS',s.fps.fps?.toFixed(0),''),card('Battery',s.battery.percent?.toFixed(0),'%'),card('Processes',s.processes.length,''));}}catch(e){{document.getElementById('host').textContent='disconnected';}}}}
 tick();setInterval(tick,1000);</script></body></html>"#
@@ -575,6 +641,23 @@ mod tests {
         assert!(out.contains("resources_processes 210"), "{out}");
         assert!(out.contains("resources_threads 3200"), "{out}");
         assert!(out.contains("resources_handles 98000"), "{out}");
+    }
+    #[test]
+    fn serves_reports_the_running_endpoint() {
+        // The settings page restarts a running server when an
+        // edited bind/port no longer matches what it serves;
+        // brackets/spaces around the same address are not a move.
+        let server = WebServer::start(
+            "127.0.0.1",
+            0,
+            "test-token".into(),
+            Arc::new(Mutex::new(SharedState::default())),
+        )
+        .unwrap();
+        assert!(server.serves("127.0.0.1", 0));
+        assert!(server.serves(" 127.0.0.1 ", 0));
+        assert!(!server.serves("0.0.0.0", 0));
+        assert!(!server.serves("127.0.0.1", 8765));
     }
     #[test]
     fn connection_limiter_caps_and_releases() {
@@ -655,6 +738,26 @@ mod tests {
             web_address("[::1]", 8765, "rm-0123abcd"),
             "http://[::1]:8765/?token=rm-0123abcd"
         );
+        // A wildcard bind is not a destination: the link names
+        // the loopback address the listener also serves, in
+        // whichever spelling the wildcard was typed.
+        assert_eq!(
+            web_address("0.0.0.0", 8765, "rm-0123abcd"),
+            "http://127.0.0.1:8765/?token=rm-0123abcd"
+        );
+        assert_eq!(
+            web_address("::", 8765, "rm-0123abcd"),
+            "http://[::1]:8765/?token=rm-0123abcd"
+        );
+        assert_eq!(
+            web_address("[0:0:0:0:0:0:0:0]", 8765, "rm-0123abcd"),
+            "http://[::1]:8765/?token=rm-0123abcd"
+        );
+        // A specific LAN address is shown as typed.
+        assert_eq!(
+            web_address("192.168.1.20", 8765, "rm-0123abcd"),
+            "http://192.168.1.20:8765/?token=rm-0123abcd"
+        );
         // A user-chosen token with query-significant characters is
         // percent-encoded so the link carries it whole, and the
         // server's own decoder recovers it exactly.
@@ -666,6 +769,24 @@ mod tests {
         );
         let query = address.split_once('?').unwrap().1;
         assert_eq!(query_token(query), token);
+    }
+    #[test]
+    fn index_html_token_cannot_close_the_script_element() {
+        // Ordinary tokens embed unchanged.
+        assert!(index_html("rm-0123abcd").contains("const token=\"rm-0123abcd\";"));
+        // A user-chosen token containing `</script>` used to
+        // terminate the script element early (Rust `{:?}` does not
+        // escape `<`), leaving a page whose script never ran.
+        // The literal must carry it escaped; the JS engine decodes
+        // `\u003c` back to the exact token for the fetch.
+        let html = index_html("x</script><script>alert(1)</script>");
+        assert!(
+            html.contains("const token=\"x\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e\";"),
+            "{html}"
+        );
+        assert_eq!(html.matches("</script>").count(), 1, "{html}");
+        // Quotes and backslashes stay escaped as before.
+        assert_eq!(js_string_literal("a\"b\\c"), "\"a\\\"b\\\\c\"");
     }
     #[test]
     fn request_head_completion_detection() {

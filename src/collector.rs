@@ -255,15 +255,7 @@ impl Collector {
                     ..Default::default()
                 });
             }
-            if !settings.preferred_gpu.is_empty() {
-                snap.gpus.sort_by_key(|g| {
-                    if g.name == settings.preferred_gpu || g.id == settings.preferred_gpu {
-                        0
-                    } else {
-                        1
-                    }
-                });
-            }
+            sort_gpus(&mut snap.gpus, &settings.preferred_gpu);
         }
         platform::enrich_nvidia_gpus(&mut snap.gpus);
         if let Some(components) = &mut self.components {
@@ -699,6 +691,45 @@ fn add_derived_sensors(snap: &mut Snapshot) {
     );
 }
 
+/// Whether a free-text preferred-device setting names `candidate`.
+/// The three preferred fields are plain text boxes, so what the user
+/// types rarely matches the reported name byte for byte: `wi-fi`
+/// for `Wi-Fi`, a trailing space from a paste, `c:` for the mount
+/// point `C:\`. Exact matching made those settings silently do
+/// nothing — the headline disk/adapter/GPU kept following the
+/// largest/busiest/first device with no hint why. Compare trimmed
+/// and case-insensitively, ignoring trailing path separators so a
+/// drive letter matches with or without its backslash (a bare `/`
+/// root still matches only itself). The comparison trims rather
+/// than `Settings::normalize`, which runs on every settings-page
+/// keystroke and would eat the space inside a name being typed
+/// (`Local Area Connection`, `NVIDIA GeForce ...`).
+fn preferred_matches(preferred: &str, candidate: &str) -> bool {
+    fn key(value: &str) -> String {
+        let trimmed = value.trim();
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        if stripped.is_empty() {
+            trimmed.to_lowercase()
+        } else {
+            stripped.to_lowercase()
+        }
+    }
+    !preferred.trim().is_empty() && key(preferred) == key(candidate)
+}
+
+/// Order GPUs so the primary GPU (head of the list) is the user's
+/// preferred GPU when one is set and present, matched by name or id
+/// under the same forgiving comparison as disks and adapters.
+fn sort_gpus(gpus: &mut [GpuInfo], preferred: &str) {
+    gpus.sort_by_key(|g| {
+        if preferred_matches(preferred, &g.name) || preferred_matches(preferred, &g.id) {
+            0
+        } else {
+            1
+        }
+    });
+}
+
 /// Order disks so the primary disk (`Snapshot::primary_disk`, the head
 /// of the list) is the user's preferred disk when one is set and
 /// present, otherwise the largest volume. The previous code sorted the
@@ -706,8 +737,9 @@ fn add_derived_sensors(snap: &mut Snapshot) {
 /// so the setting changed only the list order, never the headline
 /// read/write/activity metrics, alerts or history.
 fn sort_disks(disks: &mut [DiskInfo], preferred: &str) {
-    let is_preferred =
-        |d: &DiskInfo| !preferred.is_empty() && (d.mount_point == preferred || d.name == preferred);
+    let is_preferred = |d: &DiskInfo| {
+        preferred_matches(preferred, &d.mount_point) || preferred_matches(preferred, &d.name)
+    };
     disks.sort_by(|a, b| {
         is_preferred(b)
             .cmp(&is_preferred(a))
@@ -723,7 +755,7 @@ fn sort_disks(disks: &mut [DiskInfo], preferred: &str) {
 /// no effect at all and the headline rate hopped between adapters
 /// (VPN vs Wi-Fi vs Ethernet) from sample to sample.
 fn sort_networks(networks: &mut [NetworkInfo], preferred: &str) {
-    let is_preferred = |n: &NetworkInfo| !preferred.is_empty() && n.name == preferred;
+    let is_preferred = |n: &NetworkInfo| preferred_matches(preferred, &n.name);
     networks.sort_by(|a, b| {
         is_preferred(b)
             .cmp(&is_preferred(a))
@@ -826,8 +858,10 @@ pub(crate) fn process_tree_order(
 
 #[cfg(test)]
 mod process_tree_tests {
-    use super::{end_process_refusal, process_tree_order, prune_stale, sort_disks, sort_networks};
-    use crate::model::{DiskInfo, NetworkInfo, Snapshot};
+    use super::{
+        end_process_refusal, process_tree_order, prune_stale, sort_disks, sort_gpus, sort_networks,
+    };
+    use crate::model::{DiskInfo, GpuInfo, NetworkInfo, Snapshot};
     use std::collections::{HashMap, HashSet};
 
     #[test]
@@ -919,6 +953,53 @@ mod process_tree_tests {
         let mut nets = vec![net("b", 0.0), net("a", 0.0)];
         sort_networks(&mut nets, "");
         assert_eq!(nets[0].name, "a");
+    }
+
+    #[test]
+    fn preferred_device_matching_forgives_case_spaces_and_drive_slash() {
+        // The preferred fields are free-text boxes; exact matching
+        // made `wi-fi`, a pasted trailing space, or `c:` for `C:\\`
+        // silently name nothing.
+        let disk = |mount: &str, total: u64| DiskInfo {
+            mount_point: mount.into(),
+            total_bytes: total,
+            ..Default::default()
+        };
+        for preferred in ["c:", "C:", " c:\\ ", "C:/"] {
+            let mut disks = vec![disk("D:\\", 2_000), disk("C:\\", 500)];
+            sort_disks(&mut disks, preferred);
+            assert_eq!(disks[0].mount_point, "C:\\", "preferred {preferred:?}");
+        }
+        // A bare root still matches only itself, not every mount.
+        let mut disks = vec![disk("/home", 2_000), disk("/", 500)];
+        sort_disks(&mut disks, " / ");
+        assert_eq!(disks[0].mount_point, "/");
+
+        let net = |name: &str, down: f64| NetworkInfo {
+            name: name.into(),
+            download_bytes_per_sec: down,
+            ..Default::default()
+        };
+        let mut nets = vec![net("Wi-Fi", 10.0), net("VPN", 1_000_000.0)];
+        sort_networks(&mut nets, " wi-fi ");
+        assert_eq!(nets[0].name, "Wi-Fi");
+        // Whitespace-only names nothing: busiest still leads.
+        sort_networks(&mut nets, "   ");
+        assert_eq!(nets[0].name, "VPN");
+
+        let gpu = |id: &str, name: &str| GpuInfo {
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let mut gpus = vec![
+            gpu("0000:00:02.0", "Intel UHD Graphics"),
+            gpu("0000:01:00.0", "NVIDIA GeForce RTX 4070"),
+        ];
+        sort_gpus(&mut gpus, "nvidia geforce rtx 4070 ");
+        assert_eq!(gpus[0].id, "0000:01:00.0");
+        sort_gpus(&mut gpus, "0000:00:02.0");
+        assert_eq!(gpus[0].name, "Intel UHD Graphics");
     }
 
     #[test]

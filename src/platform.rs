@@ -1079,10 +1079,34 @@ pub fn match_physical_disk<'a>(
 /// Largest sensor-bridge file accepted, in bytes.
 const SENSOR_BRIDGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-pub fn sensor_bridge(path: &str) -> Vec<SensorReading> {
-    if path.trim().is_empty() {
-        return Vec::new();
+/// A path the user typed or pasted into Settings. Explorer's
+/// "Copy as path" wraps the result in double quotes
+/// (`"C:\tools\PresentMon.exe"`), and a paste can carry stray
+/// surrounding whitespace; both used to name a file that does not
+/// exist, so the bridge silently read nothing and PresentMon was
+/// "not found" with no hint the path itself was the problem.
+/// Double quotes cannot appear in a Windows file name, so a
+/// surrounding pair is never part of the real path. Cleaning at
+/// use time (not in the settings text box) keeps what the user
+/// sees exactly what they pasted.
+fn configured_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if unquoted.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(unquoted))
     }
+}
+
+pub fn sensor_bridge(path: &str) -> Vec<SensorReading> {
+    let Some(path) = configured_path(path) else {
+        return Vec::new();
+    };
     // The bridge is re-read on every sample, and the path is user
     // configuration: pointing it at a huge file (a growing exporter
     // log, the wrong file entirely) must not load that file into
@@ -1356,8 +1380,13 @@ static FPS_SHARED: std::sync::LazyLock<std::sync::Arc<Mutex<SharedFps>>> =
     });
 fn find_presentmon(configured: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if !configured.trim().is_empty() {
-        candidates.push(PathBuf::from(configured));
+    if let Some(path) = configured_path(configured) {
+        // The setting names the executable, but pointing it at the
+        // folder that holds PresentMon.exe is the other natural
+        // reading of "PresentMon path"; try both, the `is_file`
+        // filter below picks whichever exists.
+        candidates.push(path.join("PresentMon.exe"));
+        candidates.push(path);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -1477,6 +1506,26 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn set_auto_start(_enabled: bool) -> Result<(), String> {
     Err("auto-start is only supported on Windows".into())
+}
+
+/// Re-assert an enabled auto-start at launch, returning the write
+/// result when one was attempted. The Run value embeds the exe path
+/// from the moment the checkbox was ticked, and nothing rewrote it
+/// afterwards: move or update the exe and the ticked checkbox
+/// silently pointed at a path that no longer exists (or an old
+/// copy), so auto-start just stopped happening. Only the enabled
+/// direction is refreshed — a copy whose setting is off must not
+/// delete the entry an installed copy registered. `None` when
+/// disabled or off Windows, so callers stay silent there.
+pub fn refresh_auto_start(enabled: bool) -> Option<Result<(), String>> {
+    #[cfg(windows)]
+    {
+        if enabled {
+            return Some(set_auto_start(true));
+        }
+    }
+    let _ = enabled;
+    None
 }
 
 #[cfg(windows)]
@@ -1710,16 +1759,73 @@ pub fn open_task_manager() -> Result<(), String> {
         Err("only supported on Windows".into())
     }
 }
-pub fn restart_explorer() -> Result<(), String> {
+/// Outcome of a Restart Explorer attempt from its two halves: stopping
+/// the running shell (`taskkill.exe` exit code, or why it could not
+/// run) and launching `explorer.exe` again. The stop result used to
+/// be discarded, so a refused kill (access denied on an elevated or
+/// protected instance, taskkill itself failing to launch) still
+/// claimed "Explorer restarted" — spawning explorer.exe while the
+/// shell is alive just opens a folder window. Launching is still
+/// attempted after a failed stop: `taskkill /im` can kill the shell
+/// and then fail on another explorer.exe instance, and leaving the
+/// user with no taskbar to preserve a tidy error would be worse than
+/// an extra window. Exit code 128 is taskkill's "process not found":
+/// the shell was already gone, so the launch is a start, not a
+/// restart. A failed launch after a successful stop is the one case
+/// that strands the user without a shell, so it carries the manual
+/// recovery steps instead of a bare OS error.
+#[cfg(any(windows, test))]
+fn restart_explorer_outcome(
+    stop: Result<Option<i32>, String>,
+    launch: Result<(), String>,
+) -> Result<String, String> {
+    match (stop, launch) {
+        (Ok(Some(0)), Ok(())) => Ok("Explorer restarted".into()),
+        (Ok(Some(128)), Ok(())) => Ok("Explorer was not running; started it".into()),
+        (Ok(Some(0 | 128)), Err(e)) => Err(format!(
+            "Explorer stopped but could not be restarted: {e}. \
+             Press Ctrl+Shift+Esc, choose Run new task, and run explorer.exe"
+        )),
+        (Ok(Some(code)), Ok(())) => Err(format!(
+            "taskkill.exe failed with exit code {code}; launched Explorer, \
+             but it may not have restarted"
+        )),
+        (Ok(None), Ok(())) => Err(
+            "taskkill.exe was terminated abnormally; launched Explorer, \
+             but it may not have restarted"
+                .into(),
+        ),
+        (Err(e), Ok(())) => Err(format!(
+            "could not run taskkill.exe to stop Explorer ({e}); launched Explorer, \
+             but it may not have restarted"
+        )),
+        (Ok(Some(code)), Err(e)) => Err(format!(
+            "taskkill.exe failed with exit code {code} and launching Explorer \
+             also failed: {e}"
+        )),
+        (Ok(None), Err(e)) => Err(format!(
+            "taskkill.exe was terminated abnormally and launching Explorer \
+             also failed: {e}"
+        )),
+        (Err(stop_err), Err(e)) => Err(format!(
+            "could not run taskkill.exe to stop Explorer ({stop_err}) and \
+             launching Explorer also failed: {e}"
+        )),
+    }
+}
+pub fn restart_explorer() -> Result<String, String> {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill.exe")
+        let stop = Command::new("taskkill.exe")
             .args(["/f", "/im", "explorer.exe"])
-            .status();
-        Command::new("explorer.exe")
+            .status()
+            .map(|status| status.code())
+            .map_err(|e| e.to_string());
+        let launch = Command::new("explorer.exe")
             .spawn()
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        restart_explorer_outcome(stop, launch)
     }
     #[cfg(not(windows))]
     {
@@ -1844,8 +1950,27 @@ fn clean_temp_dir(temp: &Path) -> Result<(u64, u64, u64), String> {
     walk(temp, &mut files, &mut bytes, &mut skipped_links, 0);
     Ok((files, bytes, skipped_links))
 }
+/// Interpret the `SetThreadExecutionState` return value: it is the
+/// previous execution state, and 0 means the call failed. The
+/// result used to be discarded (and the non-Windows build was a
+/// silent no-op), so the toolbox checkbox stayed ticked claiming
+/// sleep/display-off was prevented when nothing had been applied —
+/// the machine then slept mid-presentation with no hint why.
+#[cfg(any(windows, test))]
+fn prevent_sleep_result(enabled: bool, previous_state: u32) -> Result<(), String> {
+    if previous_state != 0 {
+        return Ok(());
+    }
+    Err(if enabled {
+        "could not prevent sleep/display off (SetThreadExecutionState failed)".into()
+    } else {
+        "could not release prevent-sleep (SetThreadExecutionState failed); \
+         it may still be active"
+            .into()
+    })
+}
 #[cfg(windows)]
-pub fn set_prevent_sleep(enabled: bool) {
+pub fn set_prevent_sleep(enabled: bool) -> Result<(), String> {
     use windows::Win32::System::Power::{
         ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
     };
@@ -1854,12 +1979,13 @@ pub fn set_prevent_sleep(enabled: bool) {
     } else {
         ES_CONTINUOUS
     };
-    unsafe {
-        let _ = SetThreadExecutionState(flags);
-    }
+    let previous = unsafe { SetThreadExecutionState(flags) };
+    prevent_sleep_result(enabled, previous.0)
 }
 #[cfg(not(windows))]
-pub fn set_prevent_sleep(_enabled: bool) {}
+pub fn set_prevent_sleep(_enabled: bool) -> Result<(), String> {
+    Err("preventing sleep/display off is only supported on Windows".into())
+}
 pub fn turn_off_display() -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -2082,6 +2208,72 @@ pub fn acquire_single_instance() -> bool {
 #[cfg(not(windows))]
 pub fn acquire_single_instance() -> bool {
     true
+}
+
+/// Ask the already-running instance to show its window. A second
+/// launch used to print "already running" and exit — invisible in
+/// the Windows release build, which has no console — so
+/// double-clicking the shortcut while the panel sat hidden in the
+/// tray did nothing at all and read as the app being dead. The
+/// running instance listens on this named event (see
+/// `spawn_show_window_listener`) and brings its window forward,
+/// the same as a tray click. Creating the event here (rather than
+/// only opening it) also covers the race where the first instance
+/// holds the mutex but has not created its listener yet: the
+/// signaled manual-reset event is still there when it does.
+#[cfg(windows)]
+pub fn signal_existing_instance() {
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+    use windows::core::w;
+    if let Ok(event) =
+        unsafe { CreateEventW(None, true, false, w!("Local\\ResourcesMonitor.ShowWindow")) }
+    {
+        let _ = unsafe { SetEvent(event) };
+        // HANDLE is Copy with no Drop; closing is left to process
+        // exit, which is immediate for the second instance.
+    }
+}
+#[cfg(not(windows))]
+pub fn signal_existing_instance() {}
+
+/// Listen for `signal_existing_instance` from a later launch;
+/// each signal arrives as one `()` on the returned receiver.
+/// `None` when the event could not be created (or non-Windows),
+/// in which case a second launch simply does nothing, as before.
+#[cfg(windows)]
+pub fn spawn_show_window_listener() -> Option<std::sync::mpsc::Receiver<()>> {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{
+        CreateEventW, INFINITE, ResetEvent, WaitForSingleObject,
+    };
+    use windows::core::w;
+    let event =
+        unsafe { CreateEventW(None, true, false, w!("Local\\ResourcesMonitor.ShowWindow")) }
+            .ok()?;
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    // HANDLE is a raw pointer wrapper and not Send; carry the
+    // address across and rebuild it on the listener thread.
+    let event_addr = event.0 as usize;
+    std::thread::spawn(move || {
+        let event = windows::Win32::Foundation::HANDLE(event_addr as *mut core::ffi::c_void);
+        loop {
+            if unsafe { WaitForSingleObject(event, INFINITE) } != WAIT_OBJECT_0 {
+                return;
+            }
+            // Manual-reset: clear before reporting so one launch
+            // is one signal, and a launch that raced listener
+            // creation is reported once, not on every wait.
+            let _ = unsafe { ResetEvent(event) };
+            if tx.send(()).is_err() {
+                return;
+            }
+        }
+    });
+    Some(rx)
+}
+#[cfg(not(windows))]
+pub fn spawn_show_window_listener() -> Option<std::sync::mpsc::Receiver<()>> {
+    None
 }
 
 /// Whether the app's own window is currently shown (not hidden to tray,
@@ -2353,6 +2545,22 @@ mod open_file_location_tests {
 }
 
 #[cfg(test)]
+mod auto_start_tests {
+    use super::refresh_auto_start;
+
+    #[test]
+    fn refresh_only_attempts_a_write_when_enabled_on_windows() {
+        // Disabled never touches the registry, so a copy with the
+        // setting off cannot delete an installed copy's entry.
+        assert!(refresh_auto_start(false).is_none());
+        // Off Windows there is no Run key to refresh; attempting
+        // the write would surface a spurious startup error.
+        #[cfg(not(windows))]
+        assert!(refresh_auto_start(true).is_none());
+    }
+}
+
+#[cfg(test)]
 mod priority_tests {
     use super::{priority_class, priority_from_class};
     use crate::model::ProcessPriority;
@@ -2512,6 +2720,35 @@ mod clean_temp_tests {
 }
 
 #[cfg(test)]
+mod restart_explorer_tests {
+    use super::restart_explorer_outcome;
+
+    #[test]
+    fn a_refused_kill_is_not_reported_as_a_restart() {
+        assert_eq!(
+            restart_explorer_outcome(Ok(Some(0)), Ok(())).unwrap(),
+            "Explorer restarted"
+        );
+        // taskkill exit 128: no explorer.exe was running, so the
+        // launch started the shell rather than restarting it.
+        let started = restart_explorer_outcome(Ok(Some(128)), Ok(())).unwrap();
+        assert!(started.contains("not running"), "{started}");
+        // A refused kill still launches (the shell may already be
+        // gone), but the status must not claim a restart happened.
+        let err = restart_explorer_outcome(Ok(Some(1)), Ok(())).unwrap_err();
+        assert!(err.contains("exit code 1"), "{err}");
+        assert!(err.contains("may not have restarted"), "{err}");
+        let err = restart_explorer_outcome(Err("not found".into()), Ok(())).unwrap_err();
+        assert!(err.contains("may not have restarted"), "{err}");
+        // Stopped but not relaunched strands the user without a
+        // shell: the error carries the manual recovery steps.
+        let err = restart_explorer_outcome(Ok(Some(0)), Err("denied".into())).unwrap_err();
+        assert!(err.contains("Ctrl+Shift+Esc"), "{err}");
+        assert!(restart_explorer_outcome(Ok(None), Err("denied".into())).is_err());
+    }
+}
+
+#[cfg(test)]
 mod shutdown_tests {
     use super::{schedule_shutdown, shutdown_command_result};
 
@@ -2534,6 +2771,33 @@ mod shutdown_tests {
         // /t 0 would shut down immediately; the timer must never do that.
         let err = schedule_shutdown(0).unwrap_err();
         assert!(err.contains("at least 1 minute"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod prevent_sleep_tests {
+    use super::prevent_sleep_result;
+
+    #[test]
+    fn a_zero_previous_state_is_a_failure_not_a_success() {
+        // SetThreadExecutionState returns the previous state; any
+        // non-zero value means the new state was applied.
+        assert!(prevent_sleep_result(true, 0x8000_0001).is_ok());
+        assert!(prevent_sleep_result(false, 0x8000_0003).is_ok());
+        // 0 is the documented failure return: enabling must not
+        // claim sleep is prevented, and a failed release must warn
+        // it may still be active.
+        let err = prevent_sleep_result(true, 0).unwrap_err();
+        assert!(err.contains("could not prevent"), "{err}");
+        let err = prevent_sleep_result(false, 0).unwrap_err();
+        assert!(err.contains("may still be active"), "{err}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_reports_unsupported_instead_of_a_silent_no_op() {
+        let err = super::set_prevent_sleep(true).unwrap_err();
+        assert!(err.contains("only supported on Windows"), "{err}");
     }
 }
 
@@ -2586,7 +2850,7 @@ mod update_tests {
 
 #[cfg(test)]
 mod sensor_bridge_tests {
-    use super::{SENSOR_BRIDGE_MAX_BYTES, sensor_bridge};
+    use super::{SENSOR_BRIDGE_MAX_BYTES, configured_path, find_presentmon, sensor_bridge};
 
     fn bridge_file(name: &str, contents: &[u8]) -> std::path::PathBuf {
         let dir =
@@ -2670,5 +2934,52 @@ mod sensor_bridge_tests {
         let path = bridge_file("utf8", &[0xff, 0xfe, b'{', b'}']);
         assert!(sensor_bridge(path.to_str().unwrap()).is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn pasted_bridge_path_may_be_quoted_or_padded() {
+        // Explorer's "Copy as path" output, pasted as-is.
+        let path = bridge_file(
+            "quoted",
+            br#"{"sensors":[{"id":"cpu.temp","name":"CPU Temp","value":61.5,"unit":"C"}]}"#,
+        );
+        let raw = path.to_str().unwrap();
+        for pasted in [
+            format!("\"{raw}\""),
+            format!("  {raw}  "),
+            format!(" \"{raw}\" "),
+        ] {
+            let sensors = sensor_bridge(&pasted);
+            assert_eq!(sensors.len(), 1, "{pasted:?}");
+            assert_eq!(sensors[0].value, Some(61.5));
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn configured_path_rejects_blank_and_bare_quotes() {
+        assert_eq!(configured_path(""), None);
+        assert_eq!(configured_path("   "), None);
+        assert_eq!(configured_path("\"\""), None);
+        // A lone quote is not a pair; it stays part of the path.
+        assert_eq!(
+            configured_path("\"C:\\tools"),
+            Some(std::path::PathBuf::from("\"C:\\tools"))
+        );
+    }
+
+    #[test]
+    fn presentmon_path_may_name_the_folder_or_be_quoted() {
+        let dir = std::env::temp_dir().join(format!("rm-presentmon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("PresentMon.exe");
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(find_presentmon(dir.to_str().unwrap()), Some(exe.clone()));
+        assert_eq!(
+            find_presentmon(&format!("\"{}\"", exe.to_str().unwrap())),
+            Some(exe)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
